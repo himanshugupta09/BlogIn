@@ -1,0 +1,6 @@
+{
+  "name": "Social Feed",
+  "description": "A social network web application with hashtag discovery, rich posts, private/public user profiles, and FastAPI integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
