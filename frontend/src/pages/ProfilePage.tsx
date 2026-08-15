@@ -311,7 +311,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         </div>
 
         {/* Niche Preferred Hashtags */}
-        {profile.preferred_hashtags && profile.preferred_hashtags.length > 0 && (
+        {profile.preferred_hashtags && Array.isArray(profile.preferred_hashtags) && profile.preferred_hashtags.length > 0 && (
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between text-xs text-slate-400">
               <span className="font-semibold text-slate-300 flex items-center gap-1.5">
@@ -321,7 +321,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               {isSelf && (
                 <button
                   onClick={() => {
-                    setNewTagInput(profile.preferred_hashtags.join(', '));
+                    setNewTagInput((profile.preferred_hashtags || []).join(', '));
                     setIsEditingTags(!isEditingTags);
                   }}
                   className="text-emerald-400 hover:underline flex items-center gap-1 text-[11px]"
@@ -350,7 +350,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               </div>
             ) : (
               <div className="flex flex-wrap gap-1.5">
-                {profile.preferred_hashtags.map((tag) => (
+                {(profile.preferred_hashtags || []).map((tag) => (
                   <span
                     key={tag}
                     onClick={() => onSelectHashtag(tag)}

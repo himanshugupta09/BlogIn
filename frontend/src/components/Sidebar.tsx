@@ -140,7 +140,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
 
         {/* User Niche Preferences Widget */}
-        {user && user.preferred_hashtags.length > 0 && (
+        {user && Array.isArray(user.preferred_hashtags) && user.preferred_hashtags.length > 0 && (
           <div className="bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800/80 rounded-2xl p-3.5 space-y-2">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
               <span className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
@@ -149,7 +149,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5 pt-1">
-              {user.preferred_hashtags.map((tag) => (
+              {(user.preferred_hashtags || []).map((tag) => (
                 <span
                   key={tag}
                   onClick={() => setActiveTab('feed')}

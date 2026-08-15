@@ -60,6 +60,15 @@ export const FeedPage: React.FC<FeedPageProps> = ({
   useEffect(() => {
     fetchFeed(true);
 
+    const handlePostCreated = (e: any) => {
+      const created = e.detail?.post;
+      if (created) {
+        setPosts(prev => [created, ...prev.filter(p => String(p.id) !== String(created.id))]);
+      } else {
+        fetchFeed(false);
+      }
+    };
+
     const handlePostDeleted = (e: any) => {
       const deletedId = e.detail?.postId;
       if (deletedId) {
@@ -74,10 +83,12 @@ export const FeedPage: React.FC<FeedPageProps> = ({
       }
     };
 
+    window.addEventListener('post_created', handlePostCreated);
     window.addEventListener('post_deleted', handlePostDeleted);
     window.addEventListener('post_updated', handlePostUpdated);
 
     return () => {
+      window.removeEventListener('post_created', handlePostCreated);
       window.removeEventListener('post_deleted', handlePostDeleted);
       window.removeEventListener('post_updated', handlePostUpdated);
     };

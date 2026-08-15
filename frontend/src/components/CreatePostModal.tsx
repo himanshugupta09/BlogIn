@@ -90,7 +90,16 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
       onClose();
     } catch (err: any) {
       console.error('Failed to create post:', err);
-      setError(err?.response?.data?.detail || 'Failed to create post. Please try again.');
+      let errorMsg = 'Failed to create post. Please check backend connection.';
+      const detail = err?.response?.data?.detail;
+      if (typeof detail === 'string') {
+        errorMsg = detail;
+      } else if (Array.isArray(detail)) {
+        errorMsg = detail.map((d: any) => `${d.loc ? d.loc.slice(-1)[0] : 'field'}: ${d.msg}`).join(', ');
+      } else if (err?.message) {
+        errorMsg = err.message;
+      }
+      setError(errorMsg);
     } finally {
       setIsSubmitting(false);
     }
