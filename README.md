@@ -1,6 +1,6 @@
-# NichePulse — Niche Community Social Network
+# BlogIn — Niche Community Social Network
 
-**NichePulse** is a modern, high-performance niche social network platform built with **React**, **TypeScript**, **Tailwind CSS**, and **FastAPI**. It enables creators, developers, spiritual seekers, and specialized communities to share content, engage through custom niche hashtags, and manage public or private connections without algorithmic noise.
+**BlogIn** is a modern, high-performance niche social network platform built with **React**, **TypeScript**, **Tailwind CSS**, and **FastAPI**. It enables creators, developers, spiritual seekers, and specialized communities to share content, engage through custom niche hashtags, and manage public or private connections without algorithmic noise.
 
 ---
 
@@ -87,8 +87,8 @@
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/your-username/niche-pulse.git
-   cd niche-pulse
+   git clone https://github.com/your-username/blogin.git
+   cd blogin
    ```
 
 2. **Install frontend dependencies**:
