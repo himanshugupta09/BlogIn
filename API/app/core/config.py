@@ -28,11 +28,17 @@ class Settings(BaseSettings):
     MAX_RESUMABLE_UPLOAD_MB: int = 50
     UPLOAD_CHUNK_SIZE_BYTES: int = 1024 * 1024
 
-    # Phase 2 / 3 optional integrations (Cloudinary + Firebase)
+    # Phase 2 / 3 optional integrations (Cloudinary, S3/R2/B2 & Firebase)
     CLOUDINARY_URL: str | None = None
     CLOUDINARY_CLOUD_NAME: str | None = None
     CLOUDINARY_API_KEY: str | None = None
     CLOUDINARY_API_SECRET: str | None = None
+    S3_ENDPOINT_URL: str | None = None
+    S3_REGION: str = "auto"
+    S3_BUCKET: str | None = None
+    S3_ACCESS_KEY_ID: str | None = None
+    S3_SECRET_ACCESS_KEY: str | None = None
+    S3_PUBLIC_BASE_URL: str | None = None
     FIREBASE_SERVICE_ACCOUNT_JSON: str | None = None
 
     @model_validator(mode="after")
@@ -47,6 +53,12 @@ class Settings(BaseSettings):
         self.CLOUDINARY_CLOUD_NAME = _clean(self.CLOUDINARY_CLOUD_NAME)
         self.CLOUDINARY_API_KEY = _clean(self.CLOUDINARY_API_KEY)
         self.CLOUDINARY_API_SECRET = _clean(self.CLOUDINARY_API_SECRET)
+        self.S3_ENDPOINT_URL = _clean(self.S3_ENDPOINT_URL)
+        self.S3_REGION = _clean(self.S3_REGION) or "auto"
+        self.S3_BUCKET = _clean(self.S3_BUCKET)
+        self.S3_ACCESS_KEY_ID = _clean(self.S3_ACCESS_KEY_ID)
+        self.S3_SECRET_ACCESS_KEY = _clean(self.S3_SECRET_ACCESS_KEY)
+        self.S3_PUBLIC_BASE_URL = _clean(self.S3_PUBLIC_BASE_URL)
 
         if self.CLOUDINARY_URL and not (
             self.CLOUDINARY_CLOUD_NAME

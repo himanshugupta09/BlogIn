@@ -631,6 +631,52 @@ data class UploadCompleteResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class MediaSignRequestDto(
+    val filename: String,
+    @Json(name = "mime_type") val mimeType: String? = null,
+    val folder: String = "posts",
+    @Json(name = "total_size") val totalSize: Long? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaSignResponseDto(
+    val provider: String = "cloudinary",
+    val method: String = "POST",
+    @Json(name = "upload_url") val uploadUrl: String,
+    @Json(name = "public_url") val publicUrl: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val fields: Map<String, String> = emptyMap(),
+    @Json(name = "session_id") val sessionId: String? = null,
+    @Json(name = "attachment_type") val attachmentType: String? = null,
+    @Json(name = "resource_type") val resourceType: String? = null,
+    @Json(name = "recommended_chunk_bytes") val recommendedChunkBytes: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaConfirmRequestDto(
+    val url: String,
+    val filename: String,
+    @Json(name = "mime_type") val mimeType: String,
+    val folder: String = "posts",
+    val size: Int = 0,
+    @Json(name = "session_id") val sessionId: String? = null,
+    val storage: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaConfirmResponseDto(
+    val url: String? = null,
+    val storage: String? = null,
+    @Json(name = "session_id") val sessionId: String? = null,
+    val attachment: AttachmentItemDto? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class AvatarUrlRequestDto(
+    val url: String
+)
+
+@JsonClass(generateAdapter = true)
 data class TrendingTagDto(
     val tag: String? = null,
     val hashtag: String? = null,

@@ -22,6 +22,11 @@ settings.CLOUDINARY_URL = None
 settings.CLOUDINARY_CLOUD_NAME = None
 settings.CLOUDINARY_API_KEY = None
 settings.CLOUDINARY_API_SECRET = None
+settings.S3_ENDPOINT_URL = None
+settings.S3_BUCKET = None
+settings.S3_ACCESS_KEY_ID = None
+settings.S3_SECRET_ACCESS_KEY = None
+settings.S3_PUBLIC_BASE_URL = None
 settings.FIREBASE_SERVICE_ACCOUNT_JSON = None
 
 

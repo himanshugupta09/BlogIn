@@ -1,3 +1,4 @@
+import json
 from typing import List, Literal, Optional
 from uuid import uuid4
 
@@ -19,16 +20,19 @@ from app.auth import get_current_user
 from app.core.config import settings
 from app.core.storage import (
     chunk_file_path,
+    create_direct_upload_target,
     create_signed_upload_params,
     finalize_resumable_file,
     is_cloudinary_configured,
+    is_s3_configured,
     save_uploaded_image,
     save_uploaded_media,
+    validate_confirmed_media_url,
     validate_media_metadata,
 )
 from app.database import get_db
 from app.models import UploadSession, User, utcnow
-from app.schema import ResumableUploadInit
+from app.schema import MediaConfirmRequest, MediaSignRequest, ResumableUploadInit
 from app.services.serializers import build_user_profile_dict
 
 router = APIRouter(tags=["Media"])
@@ -80,6 +84,109 @@ async def upload_media_batch(
         "count": len(attachments),
         "storage": "cloudinary" if is_cloudinary_configured() else "local",
         "attachments": attachments,
+    }
+
+
+@router.post("/media/sign", status_code=status.HTTP_200_OK)
+async def sign_direct_upload(
+    payload: MediaSignRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a direct-to-storage upload target (Cloudinary signature or R2/B2 presigned PUT URL).
+
+    Zero media bytes pass through the API server; the client uploads directly to storage
+    and then confirms the final URL via POST /media/confirm, POST /posts/, or POST /users/me/avatar.
+    """
+    target = create_direct_upload_target(
+        filename=payload.filename,
+        mime_type=payload.mime_type,
+        folder=payload.folder,
+        total_size=payload.total_size,
+    )
+    session_id = uuid4().hex
+    session = UploadSession(
+        id=session_id,
+        user_id=current_user.id,
+        filename=payload.filename.strip()[:255],
+        mime_type=(payload.mime_type or "application/octet-stream").strip().lower()[:120],
+        folder=target["folder"],
+        total_size=payload.total_size or 0,
+        uploaded_bytes=0,
+        status="signed",
+    )
+    db.add(session)
+    await db.commit()
+    target["session_id"] = session_id
+    return target
+
+
+@router.post("/media/confirm", status_code=status.HTTP_201_CREATED)
+async def confirm_direct_upload(
+    payload: MediaConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Record a completed direct-to-storage upload URL in PostgreSQL and return normalized AttachmentItem."""
+    clean_url = validate_confirmed_media_url(payload.url)
+    _, kind = validate_media_metadata(
+        payload.filename,
+        payload.mime_type,
+        images_only=(payload.folder == "avatars"),
+    )
+
+    session = None
+    if payload.session_id:
+        session = (
+            await db.execute(
+                select(UploadSession).where(
+                    and_(
+                        UploadSession.id == payload.session_id,
+                        UploadSession.user_id == current_user.id,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+
+    if session is None:
+        session = UploadSession(
+            id=uuid4().hex,
+            user_id=current_user.id,
+            filename=payload.filename.strip()[:255],
+            mime_type=payload.mime_type.strip().lower()[:120],
+            folder=f"blogram/{payload.folder}",
+            total_size=payload.size,
+            uploaded_bytes=payload.size,
+            status="completed",
+            final_url=clean_url,
+        )
+        db.add(session)
+    else:
+        if payload.size:
+            session.total_size = payload.size
+            session.uploaded_bytes = payload.size
+        session.status = "completed"
+        session.final_url = clean_url
+        session.updated_at = utcnow()
+
+    await db.commit()
+
+    storage_name = payload.storage or (
+        "s3_presigned"
+        if is_s3_configured()
+        else ("cloudinary" if is_cloudinary_configured() else "local")
+    )
+    return {
+        "url": clean_url,
+        "storage": storage_name,
+        "session_id": session.id,
+        "attachment": {
+            "url": clean_url,
+            "type": kind,
+            "name": payload.filename.strip()[:180],
+            "mime_type": payload.mime_type.strip().lower()[:120],
+            "size": payload.size,
+        },
     }
 
 
@@ -326,17 +433,50 @@ async def abort_resumable_upload(
 
 @router.post("/users/me/avatar", status_code=status.HTTP_200_OK)
 async def upload_my_avatar(
-    file: UploadFile = File(...),
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Upload and immediately update the authenticated user's profile picture."""
-    url = await save_uploaded_image(file, folder="blogram/avatars")
+    """Update avatar from either a direct-uploaded HTTPS URL (JSON) or multipart file fallback."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "json" in content_type:
+        raw_body = await request.body()
+        try:
+            payload = json.loads(raw_body) if raw_body else {}
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid JSON payload.",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="JSON payload must be an object.",
+            )
+        raw_url = payload.get("url") or payload.get("profile_pic")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provide a valid 'url' or 'profile_pic'.",
+            )
+        url = validate_confirmed_media_url(raw_url)
+    else:
+        form = await request.form()
+        file = form.get("file")
+        if file is None or not callable(getattr(file, "read", None)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provide multipart 'file' or JSON 'url'.",
+            )
+        url = await save_uploaded_image(file, folder="blogram/avatars")
+
     current_user.profile_pic = url
     await db.commit()
     await db.refresh(current_user)
     return {
+        "message": "Avatar updated",
         "profile_pic": url,
+        "url": url,
         "user": await build_user_profile_dict(
             db, current_user, current_user.id, include_email=True
         ),

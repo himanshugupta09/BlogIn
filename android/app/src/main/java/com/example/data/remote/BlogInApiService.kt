@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.data.model.AuthResponseDto
 import com.example.data.model.AvatarUploadResponseDto
+import com.example.data.model.AvatarUrlRequestDto
 import com.example.data.model.BookmarkResponseDto
 import com.example.data.model.ChatContactsResponseDto
 import com.example.data.model.ChatMessageDeletedRequestDto
@@ -21,6 +22,10 @@ import com.example.data.model.FollowingResponseDto
 import com.example.data.model.HashtagsUpdateRequestDto
 import com.example.data.model.HealthResponseDto
 import com.example.data.model.LoginRequestDto
+import com.example.data.model.MediaConfirmRequestDto
+import com.example.data.model.MediaConfirmResponseDto
+import com.example.data.model.MediaSignRequestDto
+import com.example.data.model.MediaSignResponseDto
 import com.example.data.model.MessageResponseDto
 import com.example.data.model.NotificationsResponseDto
 import com.example.data.model.PostDto
@@ -108,6 +113,9 @@ interface BlogInApiService {
     @Multipart
     @POST("/users/me/avatar")
     suspend fun uploadAvatar(@Part file: MultipartBody.Part): AvatarUploadResponseDto
+
+    @POST("/users/me/avatar")
+    suspend fun setAvatarUrl(@Body body: AvatarUrlRequestDto): AvatarUploadResponseDto
 
     @POST("/users/me/projects")
     suspend fun createProject(@Body body: UserProjectCreateDto): UserProjectDto
@@ -244,7 +252,13 @@ interface BlogInApiService {
         @Body body: ReportRequestDto
     ): MessageResponseDto
 
-    // ==================== Batch & Resumable Media Uploads ====================
+    // ==================== Direct-to-Storage & Resumable Media Uploads ====================
+
+    @POST("/media/sign")
+    suspend fun signDirectUpload(@Body body: MediaSignRequestDto): MediaSignResponseDto
+
+    @POST("/media/confirm")
+    suspend fun confirmDirectUpload(@Body body: MediaConfirmRequestDto): MediaConfirmResponseDto
 
     @Multipart
     @POST("/media/upload-batch")

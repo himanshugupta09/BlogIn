@@ -8,7 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import decode_token
 from app.core.config import settings
 from app.core.firebase_service import is_firebase_configured
-from app.core.storage import is_cloudinary_configured, resolve_upload_dir
+from app.core.storage import (
+    is_cloudinary_configured,
+    is_direct_upload_configured,
+    resolve_upload_dir,
+)
 from app.database import get_db
 from app.routers import (
     auth,
@@ -76,6 +80,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
         "service": settings.APP_NAME,
         "firebase_enabled": is_firebase_configured(),
         "cloudinary_enabled": is_cloudinary_configured(),
+        "direct_upload_enabled": is_direct_upload_configured(),
     }
 
 

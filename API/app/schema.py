@@ -236,6 +236,23 @@ class ResumableUploadInit(BaseModel):
     folder: Literal["posts", "avatars", "chat"] = "posts"
 
 
+class MediaSignRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: Optional[str] = Field(default=None, max_length=120)
+    folder: Literal["posts", "avatars", "chat"] = "posts"
+    total_size: Optional[int] = Field(default=None, ge=1)
+
+
+class MediaConfirmRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=500)
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(default="application/octet-stream", min_length=3, max_length=120)
+    folder: Literal["posts", "avatars", "chat"] = "posts"
+    size: int = Field(default=0, ge=0)
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    storage: Optional[str] = Field(default=None, max_length=40)
+
+
 class CommentResponse(BaseModel):
     id: int
     post_id: int

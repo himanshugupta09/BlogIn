@@ -380,3 +380,146 @@ async def test_android_json_post_update_and_raw_binary_chunk_upload(client):
     assert json_upd_slash.status_code == 200
     assert json_upd_slash.json()["published"] is True
     assert len(json_upd_slash.json()["attachments"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_to_storage_sign_confirm_and_avatar_url(client, monkeypatch):
+    from app.core.config import settings
+
+    u = (await signup_user(client, "direct_up", "direct@example.com")).json()
+    h = auth_headers(u["access_token"])
+
+    # Unconfigured cloud storage returns 503 so clients know to use local fallback only in dev
+    unconf = await client.post(
+        "/media/sign",
+        headers=h,
+        json={"filename": "clip.mp4", "mime_type": "video/mp4", "folder": "posts"},
+    )
+    assert unconf.status_code == 503
+
+    # Cloudinary mode: validate format/size & issue signed target (~1KB JSON)
+    monkeypatch.setattr(settings, "CLOUDINARY_CLOUD_NAME", "demo")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_KEY", "key_1")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_SECRET", "sec_1")
+
+    bad_avatar = await client.post(
+        "/media/sign",
+        headers=h,
+        json={"filename": "doc.pdf", "mime_type": "application/pdf", "folder": "avatars"},
+    )
+    assert bad_avatar.status_code == 400
+
+    too_big = await client.post(
+        "/media/sign",
+        headers=h,
+        json={
+            "filename": "huge.mp4",
+            "mime_type": "video/mp4",
+            "folder": "posts",
+            "total_size": 999 * 1024 * 1024,
+        },
+    )
+    assert too_big.status_code == 413
+
+    sign_res = await client.post(
+        "/media/sign",
+        headers=h,
+        json={
+            "filename": "spec.pdf",
+            "mime_type": "application/pdf",
+            "folder": "chat",
+            "total_size": 204800,
+        },
+    )
+    assert sign_res.status_code == 200
+    sdata = sign_res.json()
+    assert sdata["provider"] == "cloudinary"
+    assert sdata["method"] == "POST"
+    assert sdata["resource_type"] == "raw"
+    assert sdata["attachment_type"] == "document"
+    assert sdata["fields"]["folder"] == "blogram/chat"
+    assert sdata["session_id"]
+
+    # Confirm direct upload URL records completed session & validates cloud host
+    bad_url = await client.post(
+        "/media/confirm",
+        headers=h,
+        json={
+            "url": "https://res.cloudinary.com/other_cloud/raw/upload/v1/x.pdf",
+            "filename": "spec.pdf",
+            "mime_type": "application/pdf",
+            "folder": "chat",
+            "size": 204800,
+            "session_id": sdata["session_id"],
+        },
+    )
+    assert bad_url.status_code == 400
+
+    conf_res = await client.post(
+        "/media/confirm",
+        headers=h,
+        json={
+            "url": "https://res.cloudinary.com/demo/raw/upload/v1/blogram/chat/spec.pdf",
+            "filename": "spec.pdf",
+            "mime_type": "application/pdf",
+            "folder": "chat",
+            "size": 204800,
+            "session_id": sdata["session_id"],
+        },
+    )
+    assert conf_res.status_code == 201
+    cdata = conf_res.json()
+    assert cdata["attachment"]["type"] == "document"
+    assert cdata["attachment"]["size"] == 204800
+
+    status_res = await client.get(f"/media/uploads/{sdata['session_id']}", headers=h)
+    assert status_res.status_code == 200
+    assert status_res.json()["status"] == "completed"
+    assert status_res.json()["final_url"] == cdata["url"]
+
+    # Direct avatar URL JSON registration via POST /users/me/avatar
+    avatar_res = await client.post(
+        "/users/me/avatar",
+        headers=h,
+        json={"url": "https://res.cloudinary.com/demo/image/upload/v1/blogram/avatars/a.jpg"},
+    )
+    assert avatar_res.status_code == 200
+    assert avatar_res.json()["profile_pic"].endswith("/avatars/a.jpg")
+    assert avatar_res.json()["user"]["profile_pic"].endswith("/avatars/a.jpg")
+
+    # S3 / Cloudflare R2 SigV4 presigned PUT URL mode
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setattr(settings, "S3_REGION", "auto")
+    monkeypatch.setattr(settings, "S3_BUCKET", "blogin-media")
+    monkeypatch.setattr(settings, "S3_ACCESS_KEY_ID", "AKIA_TEST")
+    monkeypatch.setattr(settings, "S3_SECRET_ACCESS_KEY", "SECRET_TEST")
+    monkeypatch.setattr(settings, "S3_PUBLIC_BASE_URL", "https://cdn.blogin.dev")
+
+    r2_sign = await client.post(
+        "/media/sign",
+        headers=h,
+        json={"filename": "shot.png", "mime_type": "image/png", "folder": "posts", "total_size": 1024},
+    )
+    assert r2_sign.status_code == 200
+    rdata = r2_sign.json()
+    assert rdata["provider"] == "s3_presigned"
+    assert rdata["method"] == "PUT"
+    assert "X-Amz-Signature=" in rdata["upload_url"]
+    assert rdata["public_url"].startswith("https://cdn.blogin.dev/blogram/posts/")
+    assert rdata["public_url"].endswith(".png")
+
+    r2_conf = await client.post(
+        "/media/confirm",
+        headers=h,
+        json={
+            "url": rdata["public_url"],
+            "filename": "shot.png",
+            "mime_type": "image/png",
+            "folder": "posts",
+            "size": 1024,
+            "session_id": rdata["session_id"],
+            "storage": "s3_presigned",
+        },
+    )
+    assert r2_conf.status_code == 201
+    assert r2_conf.json()["url"] == rdata["public_url"]

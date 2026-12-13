@@ -1,9 +1,12 @@
 import hashlib
+import hmac
 import logging
 import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Literal
+from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import httpx
@@ -81,6 +84,19 @@ def is_cloudinary_configured() -> bool:
     )
 
 
+def is_s3_configured() -> bool:
+    return bool(
+        settings.S3_ENDPOINT_URL
+        and settings.S3_BUCKET
+        and settings.S3_ACCESS_KEY_ID
+        and settings.S3_SECRET_ACCESS_KEY
+    )
+
+
+def is_direct_upload_configured() -> bool:
+    return is_s3_configured() or is_cloudinary_configured()
+
+
 def validate_media_metadata(
     filename: str,
     content_type: str | None = None,
@@ -116,7 +132,7 @@ def validate_media_metadata(
     if content_type:
         ct = content_type.lower().split(";")[0].strip()
         allowed_mimes = ALLOWED_IMAGE_MIME_TYPES if images_only else ALLOWED_MEDIA_MIME_TYPES
-        if ct not in allowed_mimes:
+        if ct != "application/octet-stream" and ct not in allowed_mimes:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Unsupported MIME type '{ct}'.",
@@ -164,6 +180,202 @@ def _cloudinary_resource_type(kind: AttachmentType) -> Literal["image", "video",
     if kind in {"video", "audio"}:
         return "video"
     return "raw"
+
+
+def _build_s3_presigned_put(
+    object_key: str,
+    expires_seconds: int = 900,
+) -> tuple[str, str]:
+    """Generate an AWS SigV4 presigned PUT URL + public URL for Cloudflare R2 / Backblaze B2 / S3."""
+    endpoint = (settings.S3_ENDPOINT_URL or "").rstrip("/")
+    parsed_ep = urlparse(endpoint)
+    host = parsed_ep.netloc
+    base_path = parsed_ep.path.rstrip("/")
+    bucket = settings.S3_BUCKET or ""
+    region = settings.S3_REGION or "auto"
+    access_key = settings.S3_ACCESS_KEY_ID or ""
+    secret_key = settings.S3_SECRET_ACCESS_KEY or ""
+
+    if not host or not bucket or not access_key or not secret_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="S3/R2 storage is not configured cleanly on the server.",
+        )
+
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    credential = f"{access_key}/{credential_scope}"
+
+    canonical_uri = f"{base_path}/{quote(bucket, safe='')}/{quote(object_key, safe='/-._~')}"
+    query_params = {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": credential,
+        "X-Amz-Date": amz_date,
+        "X-Amz-Expires": str(expires_seconds),
+        "X-Amz-SignedHeaders": "host",
+    }
+    canonical_qs = "&".join(
+        f"{quote(k, safe='-._~')}={quote(v, safe='-._~')}"
+        for k, v in sorted(query_params.items())
+    )
+    canonical_request = "\n".join(
+        [
+            "PUT",
+            canonical_uri,
+            canonical_qs,
+            f"host:{host}\n",
+            "host",
+            "UNSIGNED-PAYLOAD",
+        ]
+    )
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    def _hmac_sha256(key_bytes: bytes, msg: str) -> bytes:
+        return hmac.new(key_bytes, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = _hmac_sha256(f"AWS4{secret_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, "s3")
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(
+        k_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    presigned_url = (
+        f"{parsed_ep.scheme}://{host}{canonical_uri}?{canonical_qs}&X-Amz-Signature={signature}"
+    )
+    if settings.S3_PUBLIC_BASE_URL:
+        public_url = f"{settings.S3_PUBLIC_BASE_URL.rstrip('/')}/{object_key}"
+    else:
+        public_url = f"{parsed_ep.scheme}://{host}{canonical_uri}"
+    return presigned_url, public_url
+
+
+def create_direct_upload_target(
+    filename: str,
+    mime_type: str | None = None,
+    folder: Literal["posts", "avatars", "chat"] = "posts",
+    total_size: int | None = None,
+) -> dict:
+    """Validate file metadata & size, then issue a tiny (~1KB) direct-to-storage upload target."""
+    if not is_direct_upload_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Direct cloud storage is not configured on the server.",
+        )
+
+    suffix, kind = validate_media_metadata(
+        filename, mime_type, images_only=(folder == "avatars")
+    )
+    max_bytes = settings.MAX_RESUMABLE_UPLOAD_MB * 1024 * 1024
+    if total_size is not None and total_size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds {settings.MAX_RESUMABLE_UPLOAD_MB}MB upload limit.",
+        )
+
+    full_folder = f"blogram/{folder}"
+    effective_mime = (mime_type or "application/octet-stream").strip()
+
+    if is_s3_configured():
+        object_key = f"{full_folder}/{uuid4().hex}{suffix}"
+        upload_url, public_url = _build_s3_presigned_put(object_key)
+        return {
+            "provider": "s3_presigned",
+            "method": "PUT",
+            "upload_url": upload_url,
+            "public_url": public_url,
+            "headers": {"Content-Type": effective_mime},
+            "fields": {},
+            "attachment_type": kind,
+            "resource_type": _cloudinary_resource_type(kind),
+            "folder": full_folder,
+            "object_key": object_key,
+            "max_bytes": max_bytes,
+            "expires_in": 900,
+            "supports_chunked_resumable": False,
+            "recommended_chunk_bytes": 5 * 1024 * 1024,
+        }
+
+    resource_type = _cloudinary_resource_type(kind)
+    signed = create_signed_upload_params(folder=full_folder, resource_type=resource_type)
+    return {
+        "provider": "cloudinary",
+        "method": "POST",
+        "upload_url": signed["upload_url"],
+        "public_url": None,
+        "headers": {},
+        "fields": {
+            "api_key": signed["api_key"],
+            "timestamp": str(signed["timestamp"]),
+            "folder": signed["folder"],
+            "signature": signed["signature"],
+        },
+        "cloud_name": signed["cloud_name"],
+        "api_key": signed["api_key"],
+        "timestamp": signed["timestamp"],
+        "signature": signed["signature"],
+        "attachment_type": kind,
+        "resource_type": resource_type,
+        "folder": full_folder,
+        "max_bytes": max_bytes,
+        "expires_in": 3600,
+        "supports_chunked_resumable": True,
+        "recommended_chunk_bytes": signed["recommended_chunk_bytes"],
+    }
+
+
+def validate_confirmed_media_url(url: str) -> str:
+    """Validate that a confirmed direct-upload URL uses a safe scheme and matches configured storage."""
+    clean = url.strip()
+    parsed = urlparse(clean)
+    if parsed.scheme == "https" and parsed.netloc:
+        host = parsed.netloc.lower()
+        if is_cloudinary_configured() and not is_s3_configured():
+            if host.endswith("cloudinary.com"):
+                cloud = (settings.CLOUDINARY_CLOUD_NAME or "").strip()
+                if cloud and not parsed.path.startswith(f"/{cloud}/"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Media URL does not match configured Cloudinary cloud.",
+                    )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Media URL host does not match configured cloud storage.",
+                )
+        elif is_s3_configured():
+            allowed_hosts = set()
+            for candidate in (settings.S3_PUBLIC_BASE_URL, settings.S3_ENDPOINT_URL):
+                if candidate:
+                    netloc = urlparse(candidate).netloc.lower()
+                    if netloc:
+                        allowed_hosts.add(netloc)
+            if allowed_hosts and host not in allowed_hosts:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Media URL host does not match configured S3/R2 storage.",
+                )
+        return clean
+
+    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "10.0.2.2"}:
+        return clean
+    if clean.startswith("/uploads/") and ".." not in clean:
+        return clean
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Invalid media URL. Expected HTTPS cloud storage URL.",
+    )
 
 
 def _extract_cloudinary_error(response: httpx.Response) -> str:

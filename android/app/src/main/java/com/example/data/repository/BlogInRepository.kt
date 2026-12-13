@@ -11,8 +11,10 @@ import com.example.data.local.CachedCreatorEntity
 import com.example.data.local.CachedPostEntity
 import com.example.data.local.ServerConfigStore
 import com.example.data.model.AppNotification
+import com.example.data.model.AuthResponseDto
 import com.example.data.model.AttachmentItem
 import com.example.data.model.AttachmentItemDto
+import com.example.data.model.AvatarUrlRequestDto
 import com.example.data.model.BookmarkResponseDto
 import com.example.data.model.ChatMessageDeletedRequestDto
 import com.example.data.model.ChatNotifyRequestDto
@@ -476,23 +478,20 @@ class BlogInRepository(
             val session = syncRuntimeCredentials()
             val textPlain = "text/plain".toMediaTypeOrNull()
 
-            // Prefer batch/resumable upload to Cloudinary/backend media pipeline when files are attached
+            // Upload attachments directly to Cloudinary/R2 via signed upload target (0 media bytes via Render)
             var attachmentsJsonBody: okhttp3.RequestBody? = null
-            var directParts: List<MultipartBody.Part> = emptyList()
+            val directParts: List<MultipartBody.Part> = emptyList()
 
             if (mediaSelections.isNotEmpty()) {
-                val uploadedResult = uploader.uploadAttachments(
+                val uploadedAttachments = uploader.uploadAttachments(
                     selections = mediaSelections,
                     folder = "posts",
                     onProgress = onUploadProgress
-                )
-                val uploadedAttachments = uploadedResult.getOrNull()
-                if (!uploadedAttachments.isNullOrEmpty()) {
+                ).getOrElse { err ->
+                    return@withContext Result.failure(err)
+                }
+                if (uploadedAttachments.isNotEmpty()) {
                     attachmentsJsonBody = attachmentsListAdapter.toJson(uploadedAttachments).toRequestBody(textPlain)
-                } else {
-                    // Fallback to direct multipart upload if /media/* endpoint is unavailable
-                    onUploadProgress(0.6f, "Attaching files directly…")
-                    directParts = uploader.buildMultipartParts(mediaSelections, fieldName = "files")
                 }
             }
 
@@ -677,9 +676,14 @@ class BlogInRepository(
         runCatching {
             syncRuntimeCredentials()
             val selection = uploader.inspectUri(uri)
-            val parts = uploader.buildMultipartParts(listOf(selection), fieldName = "file")
-            val part = parts.firstOrNull() ?: throw IOException("Could not read selected avatar image")
-            val res = api.uploadAvatar(part)
+            val direct = uploader.uploadSingleDirectOrNullOnUnconfigured(selection, folder = "avatars")
+            val res = if (direct != null) {
+                api.setAvatarUrl(AvatarUrlRequestDto(url = direct.url))
+            } else {
+                val parts = uploader.buildMultipartParts(listOf(selection), fieldName = "file")
+                val part = parts.firstOrNull() ?: throw IOException("Could not read selected avatar image")
+                api.uploadAvatar(part)
+            }
             val updated = res.user ?: api.getCurrentUser()
             configStore.saveUserProfile(updated)
             updated
