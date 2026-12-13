@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isDeleteForMeUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedFor'])
+        && request.resource.data.deletedFor is list
+        && request.auth.uid in request.resource.data.deletedFor;
+    }
+
+    // 1-to-1 DM Conversations
+    match /conversations/{convId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn()
+        && request.resource.data.participants is list
+        && request.resource.data.participants.size() == 2
+        && request.auth.uid in request.resource.data.participants;
+      allow update: if isSignedIn() && request.auth.uid in resource.data.participants;
+
+      match /messages/{msgId} {
+        allow read: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
+        allow create: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants
+          && request.resource.data.senderId == request.auth.uid
+          && (
+            (request.resource.data.text is string && request.resource.data.text.size() <= 2000)
+            || (request.resource.data.attachments is list && request.resource.data.attachments.size() > 0 && request.resource.data.attachments.size() <= 10)
+            || request.resource.data.sharedPostId != null
+          );
+        // Sender can edit or soft-delete for everyone; any participant can hide via deletedFor ("Delete for me")
+        allow update: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants
+          && (
+            resource.data.senderId == request.auth.uid
+            || isDeleteForMeUpdate()
+          );
+        // Sender can permanently delete their own message
+        allow delete: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants
+          && resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // Niche Community Chat Rooms (e.g., #fastapi, #coding, #krishna)
+    match /rooms/{roomSlug}/messages/{msgId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.senderId == request.auth.uid
+        && (
+          (request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000)
+          || (request.resource.data.attachments is list && request.resource.data.attachments.size() > 0 && request.resource.data.attachments.size() <= 10)
+        );
+      allow update: if isSignedIn()
+        && (resource.data.senderId == request.auth.uid || isDeleteForMeUpdate());
+      allow delete: if isSignedIn()
+        && resource.data.senderId == request.auth.uid;
+    }
+
+    // Real-Time In-App Notification & Feed Pulse Events (written by FastAPI Admin SDK)
+    match /user_events/{uid}/events/{eventId} {
+      allow read: if isOwner(uid);
+      allow update: if isOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if false;
+    }
+
+    // Online / Typing Presence
+    match /presence/{uid} {
+      allow read: if isSignedIn();
+      allow write: if isOwner(uid);
+    }
+  }
+}

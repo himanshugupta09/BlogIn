@@ -1,22 +1,35 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import declarative_base
 
-DATABASE_URL = "postgresql+psycopg://postgres:123456@localhost:5432/fastapi_project"
+from app.core.config import settings
 
-engine = create_engine(DATABASE_URL)
 
-SessionLocal = sessionmaker(
-    autocommit=False,
-    autoflush=False,
-    bind=engine
+def _build_engine():
+    async_url = settings.async_database_url
+    kwargs: dict = {"echo": False}
+
+    if async_url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["pool_pre_ping"] = True
+        if settings.needs_postgres_ssl:
+            kwargs["connect_args"] = {"ssl": "require"}
+
+    return create_async_engine(async_url, **kwargs)
+
+
+engine = _build_engine()
+
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
 )
 
 Base = declarative_base()
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+async def get_db():
+    """FastAPI dependency yielding an async SQLAlchemy session."""
+    async with AsyncSessionLocal() as session:
+        yield session

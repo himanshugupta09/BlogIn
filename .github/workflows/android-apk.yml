@@ -1,0 +1,71 @@
+name: Build Shareable Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-apk.yml'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Android project exists
+        id: check_android
+        run: |
+          if [ -f "android/gradlew" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Export BlogIn Feed ZIP from AI Studio into android/ to enable APK builds."
+          fi
+
+      - name: Set up JDK 17
+        if: steps.check_android.outputs.exists == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure optional google-services.json
+        if: steps.check_android.outputs.exists == 'true'
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
+            echo "Decoded android/app/google-services.json"
+          else
+            echo "GOOGLE_SERVICES_JSON_B64 secret not set; building without Firebase config."
+          fi
+
+      - name: Build Debug APK
+        if: steps.check_android.outputs.exists == 'true'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Shareable APK Artifact
+        if: steps.check_android.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlogIn-Feed-Debug-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release on version tag
+        if: steps.check_android.outputs.exists == 'true' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: android/app/build/outputs/apk/debug/*.apk
+          generate_release_notes: true

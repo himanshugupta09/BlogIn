@@ -1,739 +1,953 @@
-from datetime import datetime, timezone
-import shutil
-from typing import Optional
+import json
+from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status, Query
-from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from app.auth import get_current_user
+from app.auth import get_current_user, get_optional_current_user
+from app.core.storage import save_uploaded_media
 from app.database import get_db
-from app.models import Post, User, followers_table, Comment, Notification, likes_table
-from app.schema import PostCreate, ProfileUpdate, CommentCreate
-from app.socket_manager import manager
-from fastapi import BackgroundTasks
-import asyncio
+from app.models import (
+    Comment,
+    Notification,
+    Post,
+    Report,
+    User,
+    bookmarks_table,
+    likes_table,
+    utcnow,
+)
+from app.schema import AttachmentItem, CommentCreate, CommentUpdate, ReportCreate
+from app.services.push_dispatcher import (
+    dispatch_push_and_firestore_event,
+    fetch_user_device_tokens,
+)
+from app.services.serializers import (
+    can_view_private_user,
+    get_accepted_following_ids,
+    get_blocked_user_ids,
+    hydrate_posts,
+    parse_hashtags_list,
+    serialize_hashtags_str,
+    user_to_summary,
+)
 
 router = APIRouter(tags=["Posts"])
 
-def trigger_ws_alert(user_id: int, message: dict):
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(manager.send_personal_message(message, user_id))
-    except RuntimeError:
-        pass
 
-
-
-@router.get("/users/me", status_code=status.HTTP_200_OK)
-def get_logged_in_user_profile(
-    current_user: User = Depends(get_current_user),
+def _build_visibility_clause(
+    viewer_id: Optional[int], following_ids: set[int]
 ):
-  return current_user
+    public_clause = and_(User.is_private.is_(False), Post.visibility == "public")
+    if viewer_id is None:
+        return public_clause
+
+    clauses = [Post.user_id == viewer_id, public_clause]
+    if following_ids:
+        clauses.append(Post.user_id.in_(following_ids))
+    return or_(*clauses)
+
+
+async def _load_visible_post_or_404(
+    db: AsyncSession, post_id: int, viewer_id: Optional[int]
+) -> Post:
+    post = (
+        await db.execute(
+            select(Post)
+            .options(
+                selectinload(Post.user),
+                selectinload(Post.repost_of).selectinload(Post.user),
+            )
+            .where(Post.id == post_id)
+        )
+    ).scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    if not post.published and post.user_id != viewer_id:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    if post.user and not await can_view_private_user(db, viewer_id, post.user):
+        raise HTTPException(status_code=403, detail="Not authorized to view this post")
+
+    if post.visibility == "followers" and post.user_id != viewer_id:
+        following_ids = (
+            await get_accepted_following_ids(db, viewer_id)
+            if viewer_id is not None
+            else set()
+        )
+        if post.user_id not in following_ids:
+            raise HTTPException(
+                status_code=403, detail="Only followers can view this post"
+            )
+    return post
+
 
 @router.get("/posts/", status_code=status.HTTP_200_OK)
-def get_posts(
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_user), 
-    hashtag: Optional[str] = None,
-    cursor: Optional[int] = Query(None, description="The ID of the last post fetched"),
-    limit: int = Query(10, le=50, description="Number of posts to fetch")
+async def get_posts(
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+    tab: Literal["for_you", "network", "trending", "all"] = Query("all"),
+    hashtag: str | None = None,
+    post_type: str | None = None,
+    author_open_to: str | None = None,
+    q: str | None = None,
+    cursor: int | None = Query(None, description="The ID of the last post fetched"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=50),
 ):
-    query = db.query(Post)
-    
-    # 1. Apply existing hashtag filter
-    if hashtag:
-        query = query.filter(Post.hashtags.ilike(f"%{hashtag}%"))
-        
-    # 2. Apply cursor condition for pagination
-    if cursor:
-        query = query.filter(Post.id < cursor)
-        
-    # 3. Order by newest first, then limit the results
-    posts = query.order_by(Post.id.desc()).limit(limit).all()
+    viewer_id = current_user.id if current_user else None
+    following_ids = (
+        await get_accepted_following_ids(db, viewer_id) if viewer_id else set()
+    )
+    blocked_ids = await get_blocked_user_ids(db, viewer_id) if viewer_id else set()
 
-    formatted_posts = []
-    for p in posts:
-        # Fetch the user who owns this post
-        post_owner = db.query(User).filter(User.id == p.user_id).first()
-        
-        formatted_posts.append({
-            "id": p.id,
-            "title": p.title,
-            "content": p.content,
-            "hashtags": p.hashtags,
-            "image_url": p.image_url,
-            "ratings": getattr(p, 'ratings', 0),
-            "published_at": getattr(p, 'published_at', None),
-            "user": {  # <-- Your nested dictionary logic preserved
-                "id": post_owner.id,
-                "username": post_owner.username,
-                "name": getattr(post_owner, 'name', post_owner.username),
-                "profile_pic": getattr(post_owner, 'profile_pic', None),
-                "is_private": getattr(post_owner, 'is_private', False),
-            }
-        })
-        
-    # 4. Determine the next cursor for the frontend
+    stmt = (
+        select(Post)
+        .join(User, Post.user_id == User.id)
+        .options(
+            selectinload(Post.user),
+            selectinload(Post.repost_of).selectinload(Post.user),
+        )
+        .where(Post.published.is_(True))
+        .where(_build_visibility_clause(viewer_id, following_ids))
+    )
+
+    if blocked_ids:
+        stmt = stmt.where(~Post.user_id.in_(blocked_ids))
+
+    if tab == "network":
+        if not viewer_id:
+            return {"data": [], "next_cursor": None, "next_offset": None}
+        network_ids = following_ids | {viewer_id}
+        stmt = stmt.where(Post.user_id.in_(network_ids))
+
+    if hashtag and hashtag.lower() != "all":
+        clean_tag = hashtag.strip().lstrip("#")
+        stmt = stmt.where(Post.hashtags.ilike(f"%{clean_tag}%"))
+
+    if post_type and post_type.lower() != "all":
+        stmt = stmt.where(Post.post_type == post_type.strip().lower())
+
+    if author_open_to and author_open_to.lower() != "all":
+        stmt = stmt.where(User.open_to == author_open_to.strip().lower())
+
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Post.title.ilike(pattern),
+                Post.content.ilike(pattern),
+                Post.hashtags.ilike(pattern),
+                User.username.ilike(pattern),
+                User.name.ilike(pattern),
+            )
+        )
+
+    if tab == "trending":
+        engagement_score = (
+            Post.ratings + Post.comments_count * 2 + Post.reposts_count * 2
+        )
+        stmt = stmt.order_by(engagement_score.desc(), Post.id.desc()).offset(offset)
+    elif tab == "for_you" and current_user and current_user.preferred_hashtags:
+        user_tags = parse_hashtags_list(current_user.preferred_hashtags)
+        tag_conditions = [
+            Post.hashtags.ilike(f"%{t.lstrip('#')}%") for t in user_tags
+        ]
+        if tag_conditions or following_ids:
+            boost_clauses = list(tag_conditions)
+            if following_ids:
+                boost_clauses.append(Post.user_id.in_(following_ids))
+            stmt = stmt.order_by(
+                case((or_(*boost_clauses), 1), else_=0).desc(), Post.id.desc()
+            ).offset(offset)
+        else:
+            if cursor is not None:
+                stmt = stmt.where(Post.id < cursor)
+            stmt = stmt.order_by(Post.id.desc())
+    else:
+        if cursor is not None:
+            stmt = stmt.where(Post.id < cursor)
+        stmt = stmt.order_by(Post.id.desc())
+        if offset > 0 and cursor is None:
+            stmt = stmt.offset(offset)
+
+    posts = list((await db.execute(stmt.limit(limit))).scalars().all())
+    formatted_posts = await hydrate_posts(db, posts, viewer_id)
     next_cursor = formatted_posts[-1]["id"] if len(formatted_posts) == limit else None
-        
+    next_offset = offset + len(formatted_posts) if len(formatted_posts) == limit else None
+
     return {
         "data": formatted_posts,
-        "next_cursor": next_cursor
+        "next_cursor": next_cursor,
+        "next_offset": next_offset,
     }
 
 
+@router.get("/posts/filter", status_code=status.HTTP_200_OK)
+async def get_posts_by_hashtag(
+    hashtags: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    following_ids = await get_accepted_following_ids(db, current_user.id)
+    blocked_ids = await get_blocked_user_ids(db, current_user.id)
+
+    stmt = (
+        select(Post)
+        .join(User, Post.user_id == User.id)
+        .options(
+            selectinload(Post.user),
+            selectinload(Post.repost_of).selectinload(Post.user),
+        )
+        .where(Post.published.is_(True))
+        .where(_build_visibility_clause(current_user.id, following_ids))
+    )
+    if blocked_ids:
+        stmt = stmt.where(~Post.user_id.in_(blocked_ids))
+
+    if hashtags:
+        tag_list = [
+            tag.strip().lstrip("#")
+            for tag in hashtags.replace(",", " ").split()
+            if tag.strip()
+        ]
+        if tag_list:
+            conditions = [Post.hashtags.ilike(f"%{tag}%") for tag in tag_list]
+            stmt = stmt.where(and_(*conditions))
+
+    posts = list((await db.execute(stmt.order_by(Post.id.desc()))).scalars().all())
+    return {"data": await hydrate_posts(db, posts, current_user.id)}
+
+
+@router.get("/posts/me/", status_code=status.HTTP_200_OK)
+async def get_my_posts(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    stmt = (
+        select(Post)
+        .options(
+            selectinload(Post.user),
+            selectinload(Post.repost_of).selectinload(Post.user),
+        )
+        .where(Post.user_id == current_user.id)
+        .order_by(Post.id.desc())
+    )
+    posts = list((await db.execute(stmt)).scalars().all())
+    return {"data": await hydrate_posts(db, posts, current_user.id)}
+
+
+@router.get("/posts/me/bookmarks", status_code=status.HTTP_200_OK)
+async def get_my_bookmarks(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    stmt = (
+        select(Post)
+        .join(bookmarks_table, bookmarks_table.c.post_id == Post.id)
+        .options(
+            selectinload(Post.user),
+            selectinload(Post.repost_of).selectinload(Post.user),
+        )
+        .where(bookmarks_table.c.user_id == current_user.id)
+        .order_by(bookmarks_table.c.created_at.desc())
+    )
+    posts = list((await db.execute(stmt)).scalars().all())
+    return {"data": await hydrate_posts(db, posts, current_user.id)}
+
+
+@router.get("/posts/{post_id}", status_code=status.HTTP_200_OK)
+async def get_post_detail(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    viewer_id = current_user.id if current_user else None
+    post = await _load_visible_post_or_404(db, post_id, viewer_id)
+    hydrated = await hydrate_posts(db, [post], viewer_id)
+    return hydrated[0]
+
+
+def _parse_attachments_json(raw: Optional[str]) -> list[dict]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise ValueError("attachments_json must be a JSON list")
+        return [AttachmentItem(**item).model_dump() for item in parsed]
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid attachments_json payload.",
+        ) from exc
+
+
+async def _collect_post_attachments(
+    image: UploadFile | None,
+    files: List[UploadFile],
+    attachments_json: Optional[str],
+) -> tuple[list[dict], Optional[str]]:
+    collected = _parse_attachments_json(attachments_json)
+    uploads: list[UploadFile] = []
+    if image and image.filename:
+        uploads.append(image)
+    for f in files:
+        if f and f.filename:
+            uploads.append(f)
+
+    if len(collected) + len(uploads) > 10:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A post cannot have more than 10 attachments.",
+        )
+
+    for up in uploads:
+        collected.append(await save_uploaded_media(up, folder="blogram/posts"))
+
+    first_image = next(
+        (item["url"] for item in collected if item.get("type") == "image"), None
+    )
+    return collected, first_image
+
 
 @router.post("/posts/", status_code=status.HTTP_201_CREATED)
-def create_post(
+async def create_post(
     title: str = Form(...),
     content: str = Form(...),
     hashtags: str | None = Form(None),
     published: str = Form("true"),
+    post_type: str = Form("insight"),
+    visibility: str = Form("public"),
+    repost_of_id: int | None = Form(None),
+    attachments_json: str | None = Form(None),
     image: UploadFile | None = File(None),
-    db: Session = Depends(get_db),
+    files: List[UploadFile] = File(default=[]),
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-  image_path = None
-  if image:
-    image_path = f"/uploads/{image.filename}"
-    with open(f".{image_path}", "wb") as buffer:
-      shutil.copyfileobj(image.file, buffer)
+    collected_attachments, first_image_url = await _collect_post_attachments(
+        image=image, files=files, attachments_json=attachments_json
+    )
 
-  new_post = Post(
-      title=title,
-      content=content,
-      hashtags=hashtags,
-      published=bool(published.lower() == "true"),
-      image_url=image_path,
-      user_id=current_user.id,
-      published_at=datetime.now(timezone.utc)
-  )
+    allowed_types = {"insight", "showcase", "question", "opportunity", "resource"}
+    normalized_type = post_type.strip().lower()
+    if normalized_type not in allowed_types:
+        normalized_type = "insight"
 
-  db.add(new_post)
-  db.commit()
-  db.refresh(new_post)
-  return new_post
+    normalized_visibility = "followers" if visibility.strip().lower() == "followers" else "public"
+
+    repost_target: Post | None = None
+    if repost_of_id is not None:
+        repost_target = await _load_visible_post_or_404(
+            db, repost_of_id, current_user.id
+        )
+        repost_target.reposts_count = int(repost_target.reposts_count or 0) + 1
+
+    new_post = Post(
+        title=title.strip(),
+        content=content.strip(),
+        hashtags=serialize_hashtags_str(hashtags),
+        published=published.strip().lower() == "true",
+        post_type=normalized_type,
+        visibility=normalized_visibility,
+        repost_of_id=repost_target.id if repost_target else None,
+        image_url=first_image_url,
+        attachments=collected_attachments or None,
+        user_id=current_user.id,
+        published_at=utcnow(),
+    )
+    db.add(new_post)
+    await db.commit()
+
+    created = (
+        await db.execute(
+            select(Post)
+            .options(
+                selectinload(Post.user),
+                selectinload(Post.repost_of).selectinload(Post.user),
+            )
+            .where(Post.id == new_post.id)
+        )
+    ).scalar_one()
+    return (await hydrate_posts(db, [created], current_user.id))[0]
 
 
+async def _update_post_impl(
+    post_id: int,
+    title: str | None,
+    content: str | None,
+    hashtags: str | None,
+    published: bool | None,
+    post_type: str | None,
+    visibility: str | None,
+    attachments_json: str | None,
+    image: UploadFile | None,
+    files: List[UploadFile],
+    db: AsyncSession,
+    current_user: User,
+) -> dict:
+    existing_post = (
+        await db.execute(
+            select(Post)
+            .options(
+                selectinload(Post.user),
+                selectinload(Post.repost_of).selectinload(Post.user),
+            )
+            .where(Post.id == post_id)
+        )
+    ).scalar_one_or_none()
+    if not existing_post:
+        raise HTTPException(status_code=404, detail=f"Post with id {post_id} not found")
+    if existing_post.user_id != current_user.id:
+        raise HTTPException(
+            status_code=403, detail="Not authorized to perform requested action"
+        )
+
+    has_new_files = (image is not None and bool(image.filename)) or any(
+        f and f.filename for f in files
+    )
+    if attachments_json is not None or has_new_files:
+        collected_attachments, first_image_url = await _collect_post_attachments(
+            image=image, files=files, attachments_json=attachments_json
+        )
+        existing_post.attachments = collected_attachments or None
+        existing_post.image_url = first_image_url
+    if title is not None:
+        existing_post.title = title.strip()
+    if content is not None:
+        existing_post.content = content.strip()
+    if hashtags is not None:
+        existing_post.hashtags = serialize_hashtags_str(hashtags)
+    if published is not None:
+        existing_post.published = published
+    if post_type is not None:
+        existing_post.post_type = post_type.strip().lower()
+    if visibility is not None:
+        existing_post.visibility = (
+            "followers" if visibility.strip().lower() == "followers" else "public"
+        )
+
+    await db.commit()
+    await db.refresh(existing_post)
+    return (await hydrate_posts(db, [existing_post], current_user.id))[0]
 
 
-@router.put("/posts/{id}", status_code=status.HTTP_200_OK)
-def update_post(
-    id: int,
-    title: str | None = Form(None),
-    content: str | None = Form(None),
-    hashtags: str | None = Form(None),
-    published: bool | None = Form(None),
-    image: UploadFile | None = File(None),
-    db: Session = Depends(get_db),
+def _parse_optional_bool(raw: object, field_name: str = "published") -> bool | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    if text in {"false", "0", "no", "off"}:
+        return False
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=f"Invalid boolean value for '{field_name}'.",
+    )
+
+
+def _as_optional_str(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return json.dumps(raw)
+    return raw if isinstance(raw, str) else str(raw)
+
+
+async def _parse_update_post_request(request: Request):
+    """Parse PUT /posts/{post_id} from either JSON (Android/REST) or Form/Multipart."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "json" in content_type:
+        raw_body = await request.body()
+        if not raw_body:
+            payload: dict = {}
+        else:
+            try:
+                payload = json.loads(raw_body)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid JSON payload.",
+                ) from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="JSON payload must be an object.",
+            )
+        attachments_raw = payload.get("attachments_json")
+        if (
+            attachments_raw is None
+            and "attachments" in payload
+            and payload["attachments"] is not None
+        ):
+            attachments_raw = (
+                json.dumps(payload["attachments"])
+                if not isinstance(payload["attachments"], str)
+                else payload["attachments"]
+            )
+        return (
+            _as_optional_str(payload.get("title")),
+            _as_optional_str(payload.get("content")),
+            _as_optional_str(payload.get("hashtags")),
+            _parse_optional_bool(payload.get("published")),
+            _as_optional_str(payload.get("post_type")),
+            _as_optional_str(payload.get("visibility")),
+            _as_optional_str(attachments_raw),
+            None,
+            [],
+        )
+
+    form = await request.form()
+
+    def _form_str(key: str) -> str | None:
+        val = form.get(key)
+        return val if isinstance(val, str) else None
+
+    raw_image = form.get("image")
+    image = raw_image if callable(getattr(raw_image, "read", None)) else None
+    files = [
+        item for item in form.getlist("files") if callable(getattr(item, "read", None))
+    ]
+    return (
+        _form_str("title"),
+        _form_str("content"),
+        _form_str("hashtags"),
+        _parse_optional_bool(form.get("published")),
+        _form_str("post_type"),
+        _form_str("visibility"),
+        _form_str("attachments_json"),
+        image,
+        files,
+    )
+
+
+@router.put("/posts/{post_id}", status_code=status.HTTP_200_OK)
+async def update_post(
+    post_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-  # 1. Fetch the existing post from the database
-  post_query = db.query(Post).filter(Post.id == id)
-  existing_post = post_query.first()
-
-  if not existing_post:
-    raise HTTPException(status_code=404, detail=f"Post with id {id} not found")
-
-  if existing_post.user_id != current_user.id:
-    raise HTTPException(
-        status_code=403, detail="Not authorized to perform requested action"
+    """Update a post using either JSON (`PostUpdateRequestDto`) or Form/Multipart."""
+    parsed = await _parse_update_post_request(request)
+    return await _update_post_impl(
+        post_id,
+        *parsed,
+        db,
+        current_user,
     )
 
-  # 2. Handle image upload if a new file is provided
-  image_path = existing_post.image_url
-  if image and image.filename:
-    image_path = f"/uploads/{image.filename}"
-    with open(f".{image_path}", "wb") as buffer:
-      shutil.copyfileobj(image.file, buffer)
 
-  # 3. Build an update dictionary dynamically using only provided fields
-  update_data = {}
-  if title is not None:
-    update_data["title"] = title
-  if content is not None:
-    update_data["content"] = content
-  if hashtags is not None:
-    update_data["hashtags"] = hashtags
-  if published is not None:
-    update_data["published"] = published
-  if image_path != existing_post.image_url:
-    update_data["image_url"] = image_path
-
-  # If nothing was sent to update
-  if not update_data:
-    return existing_post
-
-  # 4. Perform the database update
-  post_query.update(update_data, synchronize_session=False)
-  db.commit()
-  db.refresh(existing_post)
-
-  return existing_post
-
-
-@router.delete("/posts/{id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_post(
-    id: int,
-    db: Session = Depends(get_db),
+@router.put("/posts/{post_id}/", status_code=status.HTTP_200_OK, include_in_schema=False)
+async def update_post_slash(
+    post_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-  exist = db.query(Post).filter(Post.id == id).first()
-
-  if not exist:
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail=f"post with id: {id} was not found",
+    parsed = await _parse_update_post_request(request)
+    return await _update_post_impl(
+        post_id,
+        *parsed,
+        db,
+        current_user,
     )
 
-  if exist.user_id != current_user.id:
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Not authorized to perform requested action",
-    )
 
-  db.delete(exist)
-  db.commit()
-  return Response(status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/posts/{post_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_post(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    existing = (
+        await db.execute(select(Post).where(Post.id == post_id))
+    ).scalar_one_or_none()
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"post with id: {post_id} was not found",
+        )
+    if existing.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to perform requested action",
+        )
+
+    if existing.repost_of_id is not None:
+        original = (
+            await db.execute(select(Post).where(Post.id == existing.repost_of_id))
+        ).scalar_one_or_none()
+        if original:
+            original.reposts_count = max(0, int(original.reposts_count or 0) - 1)
+
+    await db.delete(existing)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/posts/{post_id}/rate", status_code=status.HTTP_200_OK)
-def rate_post(
+async def rate_post(
     post_id: int,
-    background_tasks: BackgroundTasks, # <--- 1. Inject BackgroundTasks
-    db: Session = Depends(get_db),
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    post = db.query(Post).filter(Post.id == post_id).first()
-    if not post:
-        raise HTTPException(status_code=404, detail="Post not found")
-        
-    existing_like = db.execute(
-        likes_table.select().where(
-            (likes_table.c.user_id == current_user.id) & 
-            (likes_table.c.post_id == post_id)
+    post = await _load_visible_post_or_404(db, post_id, current_user.id)
+
+    existing_like = (
+        await db.execute(
+            select(likes_table.c.user_id).where(
+                and_(
+                    likes_table.c.user_id == current_user.id,
+                    likes_table.c.post_id == post_id,
+                )
+            )
         )
     ).first()
 
     if existing_like:
-        # UNLIKE
-        db.execute(
-            likes_table.delete().where(
-                (likes_table.c.user_id == current_user.id) & 
-                (likes_table.c.post_id == post_id)
+        await db.execute(
+            delete(likes_table).where(
+                and_(
+                    likes_table.c.user_id == current_user.id,
+                    likes_table.c.post_id == post_id,
+                )
             )
         )
-        post.ratings = max(0, (post.ratings or 0) - 1)
+        post.ratings = max(0, int(post.ratings or 0) - 1)
         is_liked = False
         message = "Post unliked successfully."
     else:
-        # LIKE
-        db.execute(
+        await db.execute(
             likes_table.insert().values(user_id=current_user.id, post_id=post_id)
         )
-        post.ratings = (post.ratings or 0) + 1
+        post.ratings = int(post.ratings or 0) + 1
         is_liked = True
         message = "Post liked successfully."
-        
-        # --- NEW: NOTIFICATION LOGIC ---
-        # Only notify if they are liking someone else's post
+
         if post.user_id != current_user.id:
-            # 1. Save to Database
             notif = Notification(
                 recipient_id=post.user_id,
                 actor_id=current_user.id,
                 type="like",
-                message=f"@{current_user.username} liked your post."
+                entity_id=post.id,
+                message=f"@{current_user.username} liked your post.",
             )
             db.add(notif)
-            
-            # 2. Push Real-Time WebSocket Alert
-            alert_data = {
-                "type": "like",
-                "message": f"@{current_user.username} liked your post: '{post.title[:15]}...'",
-                "actor": current_user.username
-            }
-            background_tasks.add_task(trigger_ws_alert, post.user_id, alert_data)
-            
-    db.commit()
+            tokens = await fetch_user_device_tokens(db, post.user_id)
+            background_tasks.add_task(
+                dispatch_push_and_firestore_event,
+                post.user_id,
+                tokens,
+                "New post like",
+                notif.message,
+                "like",
+                {
+                    "type": "like",
+                    "actor": current_user.username,
+                    "entity_id": str(post.id),
+                },
+            )
 
+    await db.commit()
     return {
         "message": message,
         "new_rating": post.ratings,
-        "is_liked": is_liked
+        "likes_count": post.ratings,
+        "is_liked": is_liked,
     }
 
 
-
-@router.get("/posts/filter", status_code=status.HTTP_200_OK)
-def get_posts_by_hashtag(
-    hashtags: str | None = None, 
-    db: Session = Depends(get_db),
+@router.post("/posts/{post_id}/bookmark", status_code=status.HTTP_200_OK)
+async def toggle_bookmark(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-  query = db.query(Post)
+    post = await _load_visible_post_or_404(db, post_id, current_user.id)
 
-  if hashtags:
-    cleaned_input = hashtags.replace(",", " ")
-    tag_list = [tag.strip() for tag in cleaned_input.split() if tag.strip()]
-
-    if tag_list:
-      conditions = [Post.hashtags.contains(tag) for tag in tag_list]
-      query = query.filter(and_(*conditions))
-
-  posts = query.all()
-
-  # Apply the exact same formatting fix here!
-  formatted_posts = []
-  for p in posts:
-      # Fetch the user who owns this post
-      post_owner = db.query(User).filter(User.id == p.user_id).first()
-      
-      formatted_posts.append({
-          "id": p.id,
-          "title": p.title,
-          "content": p.content,
-          "hashtags": p.hashtags,
-          "image_url": p.image_url,
-          "ratings": getattr(p, 'ratings', 0),
-          "published_at": getattr(p, 'published_at', None),
-          "user": {  # <-- This tells the frontend who the author is!
-              "id": post_owner.id,
-              "username": post_owner.username,
-              "name": getattr(post_owner, 'name', post_owner.username),
-              "profile_pic": getattr(post_owner, 'profile_pic', None),
-              "is_private": getattr(post_owner, 'is_private', False),
-          }
-      })
-      
-  return {"data": formatted_posts}
-
-
-@router.get("/users/{username}/profile", status_code=status.HTTP_200_OK)
-def get_user_profile(username: str, db: Session = Depends(get_db)):
-  user = db.query(User).filter(User.username == username).first()
-  if not user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  # Return user data along with follower/following counts if available
-  return {
-      "id": user.id,
-      "username": user.username,
-      "bio": user.bio,
-      "profile_pic": user.profile_pic,
-      "is_private": user.is_private,
-  }
-
-
-@router.get("/posts/me/", status_code=status.HTTP_200_OK)
-def get_my_posts(
-    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
-):
-  posts = db.query(Post).filter(Post.user_id == current_user.id).all()
-  
-  formatted_posts = []
-  for p in posts:
-      formatted_posts.append({
-          "id": p.id,
-          "title": p.title,
-          "content": p.content,
-          "hashtags": p.hashtags,
-          "image_url": p.image_url,
-          "ratings": getattr(p, 'ratings', 0),
-          "published_at": getattr(p, 'published_at', None),
-          "user": {
-              "id": current_user.id,
-              "username": current_user.username,
-              "name": getattr(current_user, 'name', current_user.username),
-              "profile_pic": getattr(current_user, 'profile_pic', None),
-              "is_private": getattr(current_user, 'is_private', False),
-          }
-      })
-      
-  return {"data": formatted_posts}
-
-
-@router.post("/users/{user_id}/follow", status_code=status.HTTP_200_OK)
-def follow_user(
-    user_id: int, 
-    background_tasks: BackgroundTasks, 
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_user)
-):
-  if current_user.id == user_id:
-    raise HTTPException(status_code=400, detail="You cannot follow yourself.")
-
-  target_user = db.query(User).filter(User.id == user_id).first()
-  if not target_user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  existing = db.execute(
-      followers_table.select().where(
-          (followers_table.c.follower_id == current_user.id)
-          & (followers_table.c.followed_id == user_id)
-      )
-  ).first()
-
-  if existing:
-    if existing.status == "pending":
-      return {"message": "Follow request already sent and is pending."}
-    return {"message": "You are already following this user."}
-
-  # Determine status based on profile privacy
-  new_status = "pending" if target_user.is_private else "accepted"
-  if new_status == "pending":
-        # ... database insert ...
-        
-        # Send the WebSocket alert using the imported manager
-        alert_data = {
-            "type": "follow_request",
-            "message": f"@{current_user.username} requested to follow you.",
-        }
-        background_tasks.add_task(trigger_ws_alert, user_id, alert_data)
-        
-        return {"message": "Follow request sent."}
-
-  # Insert into the junction table
-  db.execute(
-      followers_table.insert().values(
-          follower_id=current_user.id, followed_id=user_id, status=new_status
-      )
-  )
-  db.commit()
-
-  if new_status == "pending":
-    return {
-        "message": "Follow request sent. This account is private."
-    }
-  return {
-      "message": f"Successfully started following {target_user.username}"
-  }
-
-
-@router.delete("/users/{user_id}/follow", status_code=status.HTTP_200_OK)
-def unfollow_user(
-    user_id: int, 
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_user)
-):
-    target_user = db.query(User).filter(User.id == user_id).first()
-    if not target_user:
-        raise HTTPException(status_code=404, detail="User not found")
-        
-    existing_follow = db.execute(
-        followers_table.select().where(
-            (followers_table.c.follower_id == current_user.id) & 
-            (followers_table.c.followed_id == user_id)
+    existing = (
+        await db.execute(
+            select(bookmarks_table.c.user_id).where(
+                and_(
+                    bookmarks_table.c.user_id == current_user.id,
+                    bookmarks_table.c.post_id == post_id,
+                )
+            )
         )
     ).first()
 
-    if existing_follow:
-        db.execute(
-            followers_table.delete().where(
-                (followers_table.c.follower_id == current_user.id) & 
-                (followers_table.c.followed_id == user_id)
+    if existing:
+        await db.execute(
+            delete(bookmarks_table).where(
+                and_(
+                    bookmarks_table.c.user_id == current_user.id,
+                    bookmarks_table.c.post_id == post_id,
+                )
             )
         )
-        db.commit()
-        return {"message": f"You unfollowed @{target_user.username}."}
-        
-    return {"message": "You are not following this user."}
+        post.bookmarks_count = max(0, int(post.bookmarks_count or 0) - 1)
+        is_bookmarked = False
+    else:
+        await db.execute(
+            bookmarks_table.insert().values(user_id=current_user.id, post_id=post_id)
+        )
+        post.bookmarks_count = int(post.bookmarks_count or 0) + 1
+        is_bookmarked = True
 
-
-@router.post("/users/requests/{follower_id}/accept", status_code=status.HTTP_200_OK)
-def accept_follow_request(
-    follower_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  # Update the pending request to accepted where current_user is being followed
-  result = db.execute(
-      followers_table.update()
-      .where(
-          (followers_table.c.follower_id == follower_id)
-          & (followers_table.c.followed_id == current_user.id)
-          & (followers_table.c.status == "pending")
-      )
-      .values(status="accepted")
-  )
-  db.commit()
-  notif = Notification(
-        recipient_id=follower_id,  # The original requester
-        actor_id=current_user.id,
-        type="follow_accepted",
-        message=f"@{current_user.username} accepted your follow request!"
-    )
-  db.add(notif)
-  db.commit()
-    
-  return {"message": "Follow request accepted."}
-
-
-
-@router.get("/users/{username}/followers", status_code=status.HTTP_200_OK)
-def get_followers_list(
-    username: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  user = db.query(User).filter(User.username == username).first()
-  if not user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  # Fetch all users who follow this user (with accepted status)
-  follower_ids = [
-      row.follower_id
-      for row in db.execute(
-          followers_table.select().where(
-              (followers_table.c.followed_id == user.id)
-              & (followers_table.c.status == "accepted")
-          )
-      ).fetchall()
-  ]
-
-  followers = db.query(User).filter(User.id.in_(follower_ids)).all()
-  return {"followers": followers}
-
-
-@router.get("/users/{username}/following", status_code=status.HTTP_200_OK)
-def get_following_list(
-    username: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  user = db.query(User).filter(User.username == username).first()
-  if not user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  # Fetch all users this user is following
-  followed_ids = [
-      row.followed_id
-      for row in db.execute(
-          followers_table.select().where(
-              (followers_table.c.follower_id == user.id)
-              & (followers_table.c.status == "accepted")
-          )
-      ).fetchall()
-  ]
-
-  following = db.query(User).filter(User.id.in_(followed_ids)).all()
-  return {"following": following}
-
-
-
-@router.get("/users/{username}/followers", status_code=status.HTTP_200_OK)
-def get_followers_list(
-    username: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  user = db.query(User).filter(User.username == username).first()
-  if not user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  # Fetch all users who follow this user (with accepted status)
-  follower_ids = [
-      row.follower_id
-      for row in db.execute(
-          followers_table.select().where(
-              (followers_table.c.followed_id == user.id)
-              & (followers_table.c.status == "accepted")
-          )
-      ).fetchall()
-  ]
-
-  followers = db.query(User).filter(User.id.in_(follower_ids)).all()
-  return {"followers": followers}
-
-
-@router.get("/users/{username}/following", status_code=status.HTTP_200_OK)
-def get_following_list(
-    username: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  user = db.query(User).filter(User.username == username).first()
-  if not user:
-    raise HTTPException(status_code=404, detail="User not found")
-
-  # Fetch all users this user is following
-  followed_ids = [
-      row.followed_id
-      for row in db.execute(
-          followers_table.select().where(
-              (followers_table.c.follower_id == user.id)
-              & (followers_table.c.status == "accepted")
-          )
-      ).fetchall()
-  ]
-
-  following = db.query(User).filter(User.id.in_(followed_ids)).all()
-  return {"following": following}
-
-
-@router.put("/users/me/profile", status_code=status.HTTP_200_OK)
-def update_user_profile(
-    profile_data: ProfileUpdate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-  # 1. Handle Username Update (Ensure uniqueness)
-  if profile_data.username and profile_data.username != current_user.username:
-    # Check if another user already has this username
-    existing_user = (
-        db.query(User)
-        .filter(User.username == profile_data.username)
-        .first()
-    )
-    if existing_user:
-      raise HTTPException(
-          status_code=status.HTTP_400_BAD_REQUEST,
-          detail="Username is already taken by another user.",
-      )
-    current_user.username = profile_data.username
-
-  # 2. Update other fields if provided
-  if profile_data.name is not None:
-    current_user.name = profile_data.name
-
-  if profile_data.bio is not None:
-    current_user.bio = profile_data.bio
-
-  if profile_data.profile_pic is not None:
-    current_user.profile_pic = profile_data.profile_pic
-
-  if profile_data.is_private is not None:
-    current_user.is_private = profile_data.is_private
-
-  # 3. Commit changes to database
-  db.commit()
-  db.refresh(current_user)
-
-  return {
-      "message": "Profile updated successfully",
-      "user": {
-          "id": current_user.id,
-          "username": current_user.username,
-          "name": current_user.name,
-          "email": current_user.email,
-          "bio": current_user.bio,
-          "profile_pic": current_user.profile_pic,
-          "is_private": current_user.is_private,
-      },
-  }
+    await db.commit()
+    return {
+        "bookmarks_count": post.bookmarks_count,
+        "is_bookmarked": is_bookmarked,
+    }
 
 
 @router.post("/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
-def add_comment(
+async def add_comment(
     post_id: int,
     comment_data: CommentCreate,
-    background_tasks: BackgroundTasks, # <--- 1. Inject BackgroundTasks
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    post = db.query(Post).filter(Post.id == post_id).first()
-    if not post:
-        raise HTTPException(status_code=404, detail="Post not found")
-        
+    post = await _load_visible_post_or_404(db, post_id, current_user.id)
+
+    parent_author_id: int | None = None
+    if comment_data.parent_id is not None:
+        parent = (
+            await db.execute(
+                select(Comment).where(
+                    and_(
+                        Comment.id == comment_data.parent_id,
+                        Comment.post_id == post_id,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if not parent:
+            raise HTTPException(
+                status_code=404, detail="Parent comment not found on this post"
+            )
+        parent_author_id = parent.user_id
+
     new_comment = Comment(
-        content=comment_data.content,
+        content=comment_data.content.strip(),
         post_id=post_id,
-        user_id=current_user.id
+        user_id=current_user.id,
+        parent_id=comment_data.parent_id,
     )
-    
     db.add(new_comment)
-    
-    # --- NEW: NOTIFICATION LOGIC ---
+    post.comments_count = int(post.comments_count or 0) + 1
+
+    push_targets: list[tuple[int, str, str]] = []
     if post.user_id != current_user.id:
-        # 1. Save to Database
         notif = Notification(
             recipient_id=post.user_id,
             actor_id=current_user.id,
             type="comment",
-            message=f"@{current_user.username} commented on your post."
+            entity_id=post.id,
+            message=f"@{current_user.username} commented on your post.",
         )
         db.add(notif)
-        
-        # 2. Push Real-Time WebSocket Alert
-        alert_data = {
-            "type": "comment",
-            "message": f"@{current_user.username} commented: '{comment_data.content[:20]}...'",
-            "actor": current_user.username
-        }
-        background_tasks.add_task(trigger_ws_alert, post.user_id, alert_data)
+        push_targets.append((post.user_id, "New comment", notif.message))
 
-    db.commit()
-    db.refresh(new_comment)
-    
+    if parent_author_id and parent_author_id not in {current_user.id, post.user_id}:
+        reply_notif = Notification(
+            recipient_id=parent_author_id,
+            actor_id=current_user.id,
+            type="comment_reply",
+            entity_id=post.id,
+            message=f"@{current_user.username} replied to your comment.",
+        )
+        db.add(reply_notif)
+        push_targets.append((parent_author_id, "New reply", reply_notif.message))
+
+    await db.commit()
+    await db.refresh(new_comment)
+
+    for target_id, push_title, push_body in push_targets:
+        tokens = await fetch_user_device_tokens(db, target_id)
+        background_tasks.add_task(
+            dispatch_push_and_firestore_event,
+            target_id,
+            tokens,
+            push_title,
+            push_body,
+            "comment",
+            {
+                "type": "comment",
+                "actor": current_user.username,
+                "entity_id": str(post.id),
+            },
+        )
+
     return {
         "id": new_comment.id,
         "post_id": new_comment.post_id,
+        "parent_id": new_comment.parent_id,
         "content": new_comment.content,
         "created_at": new_comment.created_at,
-        "author": {
-            "id": current_user.id,
-            "username": current_user.username,
-            "name": getattr(current_user, 'name', current_user.username),
-            "profile_pic": getattr(current_user, 'profile_pic', None)
-        }
+        "author": user_to_summary(current_user),
     }
 
 
-
 @router.get("/posts/{post_id}/comments", status_code=status.HTTP_200_OK)
-def get_comments(post_id: int, db: Session = Depends(get_db)):
-    comments = db.query(Comment).filter(Comment.post_id == post_id).all()
-    
-    formatted_comments = []
-    for c in comments:
-        formatted_comments.append({
+async def get_comments(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    viewer_id = current_user.id if current_user else None
+    await _load_visible_post_or_404(db, post_id, viewer_id)
+
+    comments = (
+        await db.execute(
+            select(Comment)
+            .options(selectinload(Comment.user))
+            .where(Comment.post_id == post_id)
+            .order_by(Comment.created_at.asc())
+        )
+    ).scalars().all()
+
+    return [
+        {
             "id": c.id,
             "post_id": c.post_id,
+            "parent_id": c.parent_id,
             "content": c.content,
             "created_at": c.created_at,
-            "author": {  # Keep this as 'author' so the frontend React code understands it
-                "id": c.user.id,                      # Changed from c.author to c.user
-                "username": c.user.username,          # Changed from c.author to c.user
-                "name": getattr(c.user, 'name', c.user.username),
-                "profile_pic": getattr(c.user, 'profile_pic', None)
-            }
-        })
-        
-    return formatted_comments
+            "author": user_to_summary(c.user),
+        }
+        for c in comments
+    ]
 
-@router.get("/users/search", status_code=status.HTTP_200_OK)
-def search_users(
-    query: str, 
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+
+@router.put("/posts/{post_id}/comments/{comment_id}", status_code=status.HTTP_200_OK)
+async def update_comment(
+    post_id: int,
+    comment_id: int,
+    payload: CommentUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    if not query or len(query.strip()) == 0:
-        return {"users": []}
-        
-    # Search for matching usernames or names
-    search_results = db.query(User).filter(
-        or_(
-            User.username.ilike(f"%{query}%")
+    comment = (
+        await db.execute(
+            select(Comment).where(
+                and_(Comment.id == comment_id, Comment.post_id == post_id)
+            )
         )
-    ).limit(20).all()
-    
-    formatted_users = []
-    for u in search_results:
-        formatted_users.append({
-            "id": u.id,
-            "username": u.username,
-            "name": getattr(u, 'name', u.username),
-            "profile_pic": getattr(u, 'profile_pic', None),
-            "is_private": getattr(u, 'is_private', False),
-        })
-        
-    return {"users": formatted_users}
+    ).scalar_one_or_none()
+    if not comment:
+        raise HTTPException(status_code=404, detail="Comment not found")
+    if comment.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to edit this comment")
 
-@router.get("/notifications", status_code=status.HTTP_200_OK)
-def get_my_notifications(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    notifs = db.query(Notification).filter(
-        Notification.recipient_id == current_user.id
-    ).order_by(Notification.created_at.desc()).limit(20).all()
-    
-    return {"notifications": notifs}
+    comment.content = payload.content.strip()
+    await db.commit()
+    await db.refresh(comment)
+    return {
+        "id": comment.id,
+        "post_id": comment.post_id,
+        "parent_id": comment.parent_id,
+        "content": comment.content,
+        "created_at": comment.created_at,
+        "author": user_to_summary(current_user),
+    }
+
+
+@router.delete(
+    "/posts/{post_id}/comments/{comment_id}", status_code=status.HTTP_200_OK
+)
+async def delete_comment(
+    post_id: int,
+    comment_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    post = (
+        await db.execute(select(Post).where(Post.id == post_id))
+    ).scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    comment = (
+        await db.execute(
+            select(Comment).where(
+                and_(Comment.id == comment_id, Comment.post_id == post_id)
+            )
+        )
+    ).scalar_one_or_none()
+    if not comment:
+        raise HTTPException(status_code=404, detail="Comment not found")
+
+    if comment.user_id != current_user.id and post.user_id != current_user.id:
+        raise HTTPException(
+            status_code=403, detail="Not authorized to delete this comment"
+        )
+
+    replies_res = await db.execute(
+        select(func.count())
+        .select_from(Comment)
+        .where(and_(Comment.post_id == post_id, Comment.parent_id == comment_id))
+    )
+    replies_count = int(replies_res.scalar() or 0)
+
+    await db.execute(
+        delete(Comment).where(
+            and_(Comment.post_id == post_id, Comment.parent_id == comment_id)
+        )
+    )
+    await db.delete(comment)
+    post.comments_count = max(0, int(post.comments_count or 0) - (1 + replies_count))
+    await db.commit()
+    return {
+        "message": "Comment deleted",
+        "deleted_count": 1 + replies_count,
+        "comments_count": post.comments_count,
+    }
+
+
+@router.post("/posts/{post_id}/report", status_code=status.HTTP_201_CREATED)
+async def report_post(
+    post_id: int,
+    payload: ReportCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    post = (
+        await db.execute(select(Post).where(Post.id == post_id))
+    ).scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    db.add(
+        Report(
+            reporter_id=current_user.id,
+            target_type="post",
+            target_id=post_id,
+            reason=payload.reason.strip(),
+        )
+    )
+    await db.commit()
+    return {"message": "Report submitted"}

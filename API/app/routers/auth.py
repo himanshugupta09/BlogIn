@@ -1,134 +1,211 @@
-from datetime import datetime, timedelta, timezone
-import os
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
-from sqlalchemy.orm import Session
-from passlib.context import CryptContext
-from app.auth import ACCESS_TOKEN_EXPIRE_MINUTES, create_access_token, create_refresh_token
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from jose import JWTError
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+)
 from app.database import get_db
-from app.models import User
-from app.schema import TokenRefreshRequest, UserCreate, UserLogin
+from app.models import DeviceToken, User, utcnow
+from app.schema import TokenRefreshRequest, UserCreate
+from app.services.serializers import build_user_profile_dict, serialize_hashtags_str
 from app.utils import hash_password, verify_password
-from fastapi.security import OAuth2PasswordRequestForm
 
 router = APIRouter(tags=["Authentication & Users"])
 
 
+async def authenticate_user(
+    db: AsyncSession, identifier: str, password: str
+) -> User | None:
+    """Authenticate a user by username or email (case-insensitive)."""
+    cleaned = identifier.strip().lower()
+    if not cleaned:
+        return None
 
-def authenticate_user(db: Session, username: str, password: str):
-  # 1. Search for the user in your database by username (or email)
-  user = db.query(User).filter(User.username == username).first()
-
-  # 2. If user doesn't exist, return False
-  if not user:
-    print(f"User with username '{username}' not found.")
-    return False
-
-  # 3. Verify the plain password against the user's hashed password in the DB
-  if not verify_password(password, user.hashed_password):
-    print(f"Invalid password for user '{username}'.")
-    return False
-
-  # 4. If authentication passes, return the user object
-  return user
-
-
+    stmt = select(User).where(
+        or_(
+            func.lower(User.username) == cleaned,
+            func.lower(User.email) == cleaned,
+        )
+    )
+    result = await db.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user or not verify_password(password, user.hashed_password):
+        return None
+    return user
 
 
 @router.post("/auth/login", status_code=status.HTTP_200_OK)
-def login_for_access_token(
-    form_data: OAuth2PasswordRequestForm = Depends(),
-    db: Session = Depends(get_db),
+async def login_for_access_token(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
 ):
-  # 1. Authenticate user from database using form_data.username and form_data.password
-  user = authenticate_user(db, form_data.username, form_data.password)
-  if not user:
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Incorrect username or password",
-    )
+    """Authenticate using either JSON ({username, password}) or OAuth2 form-data."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    identifier = ""
+    password = ""
 
-  # 2. Create access token
-  access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+            identifier = str(body.get("username") or body.get("email") or "")
+            password = str(body.get("password") or "")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid JSON login payload.",
+            ) from exc
+    else:
+        form = await request.form()
+        identifier = str(form.get("username") or form.get("email") or "")
+        password = str(form.get("password") or "")
 
-# Make sure "user_id" matches what get_current_user expects!
-  access_token = create_access_token(
-      data={"user_id": user.id}
-  )
-  return {"access_token": access_token, "token_type": "bearer"}
+    user = await authenticate_user(db, identifier, password)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username/email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
+    user.last_active_at = utcnow()
+    await db.commit()
+    await db.refresh(user)
 
-@router.post("/auth/signup", status_code=status.HTTP_201_CREATED)
-def signup(user_data: UserCreate, db: Session = Depends(get_db)):
-    # 1. Check if the username already exists
-    existing_user = db.query(User).filter(User.username == user_data.username).first()
-    if existing_user:
-        raise HTTPException(status_code=400, detail="Username already registered")
-    
-    # 2. Hash the password
-    # Setup password hashing context
-    pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-    hashed_password = pwd_context.hash(user_data.password)
-    
-    # 3. Save the new user to the database
-    new_user = User(
-        username=user_data.username,
-        name=user_data.name,
-        email=user_data.email,
-        hashed_password=hashed_password,
-        is_private=user_data.is_private,
-        # If you store hashtags as a single string, join them here:
-        # preferred_hashtags=" ".join(user_data.preferred_hashtags) if user_data.preferred_hashtags else ""
-    )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-    
-    # 4. Generate a REAL access token (Ensure the key matches what your get_current_user expects!)
-    access_token = create_access_token(data={"user_id": new_user.id}) 
-    
-    # 5. Return the expected payload for the frontend
+    access_token = create_access_token(data={"user_id": user.id})
+    refresh_token = create_refresh_token(data={"user_id": user.id})
+    user_payload = await build_user_profile_dict(db, user, user.id, include_email=True)
+
     return {
         "access_token": access_token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
-        "user": {
-            "id": new_user.id,
-            "username": new_user.username,
-            "name": new_user.name,
-            "is_private": new_user.is_private
-        }
+        "user": user_payload,
     }
 
 
+@router.post("/auth/signup", status_code=status.HTTP_201_CREATED)
+async def signup(
+    user_data: UserCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Register a new user account with niche preferences and craft metadata."""
+    normalized_username = user_data.username.strip().lower()
+    normalized_email = user_data.email.strip().lower()
 
-@router.post("/refresh")
-def refresh_token(request: TokenRefreshRequest, db: Session = Depends(get_db)):
-  credentials_exception = HTTPException(
-      status_code=status.HTTP_401_UNAUTHORIZED,
-      detail="Could not validate credentials",
-      headers={"WWW-Authenticate": "Bearer"},
-  )
+    existing_username = (
+        await db.execute(
+            select(User).where(func.lower(User.username) == normalized_username)
+        )
+    ).scalar_one_or_none()
+    if existing_username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username already registered",
+        )
 
-  try:
-    SECRET_KEY = os.getenv("JWT_SECRET_KEY")
-    payload = jwt.decode(
-        request.refresh_token, SECRET_KEY, algorithms=["HS256"]
+    existing_email = (
+        await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+    ).scalar_one_or_none()
+    if existing_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered",
+        )
+
+    new_user = User(
+        username=normalized_username,
+        name=user_data.name.strip(),
+        email=normalized_email,
+        hashed_password=hash_password(user_data.password),
+        is_private=bool(user_data.is_private),
+        preferred_hashtags=serialize_hashtags_str(user_data.preferred_hashtags),
+        headline=user_data.headline,
+        location=user_data.location,
+        open_to=user_data.open_to,
+        skills=user_data.skills or [],
+        last_active_at=utcnow(),
     )
-    user_id: int = payload.get("user_id")
-    token_type: str = payload.get("type")
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
 
-    if user_id is None or token_type != "refresh":
-      raise credentials_exception
+    access_token = create_access_token(data={"user_id": new_user.id})
+    refresh_token = create_refresh_token(data={"user_id": new_user.id})
+    user_payload = await build_user_profile_dict(
+        db, new_user, new_user.id, include_email=True
+    )
 
-  except JWTError:
-    raise credentials_exception
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "user": user_payload,
+    }
 
-  user = db.query(User).filter(User.id == user_id).first()
-  if user is None:
-    raise credentials_exception
 
-  new_access_token = create_access_token(data={"user_id": user.id})
+async def _handle_refresh_token(
+    request: TokenRefreshRequest,
+    db: AsyncSession,
+) -> dict:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate refresh token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
-  return {"access_token": new_access_token, "token_type": "bearer"}
+    try:
+        payload = decode_token(request.refresh_token)
+        user_id = payload.get("user_id")
+        token_type = payload.get("type")
+        if user_id is None or token_type != "refresh":
+            raise credentials_exception
+    except JWTError as exc:
+        raise credentials_exception from exc
 
+    result = await db.execute(select(User).where(User.id == int(user_id)))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise credentials_exception
+
+    new_access_token = create_access_token(data={"user_id": user.id})
+    new_refresh_token = create_refresh_token(data={"user_id": user.id})
+    return {
+        "access_token": new_access_token,
+        "refresh_token": new_refresh_token,
+        "token_type": "bearer",
+    }
+
+
+@router.post("/auth/refresh", status_code=status.HTTP_200_OK)
+async def refresh_token_auth(
+    request: TokenRefreshRequest, db: AsyncSession = Depends(get_db)
+):
+    return await _handle_refresh_token(request, db)
+
+
+@router.post("/refresh", status_code=status.HTTP_200_OK)
+async def refresh_token_legacy(
+    request: TokenRefreshRequest, db: AsyncSession = Depends(get_db)
+):
+    return await _handle_refresh_token(request, db)
+
+
+@router.post("/auth/logout", status_code=status.HTTP_200_OK)
+async def logout(
+    device_token: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    if device_token:
+        existing = (
+            await db.execute(
+                select(DeviceToken).where(DeviceToken.token == device_token)
+            )
+        ).scalar_one_or_none()
+        if existing:
+            await db.delete(existing)
+            await db.commit()
+    return {"message": "Logged out successfully"}

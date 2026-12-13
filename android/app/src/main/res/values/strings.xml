@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">BlogIn Feed</string>
+    <string name="nav_feed">Feed</string>
+    <string name="nav_people">Network</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_profile">Profile</string>
+    <string name="feed_masthead_subtitle">Niche craft &amp; builders network</string>
+    <string name="action_follow">Follow</string>
+    <string name="action_following">Following</string>
+    <string name="action_requested">Requested</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_new_post">Post</string>
+    <string name="cd_connect_hero">Editorial network illustration</string>
+    <string name="cd_deploy_banner">Cloud API deployment illustration</string>
+</resources>

@@ -1,0 +1,318 @@
+import hashlib
+import shutil
+import time
+from pathlib import Path
+from typing import Dict, Literal
+from uuid import uuid4
+
+import httpx
+from fastapi import HTTPException, UploadFile, status
+
+from app.core.config import BASE_DIR, settings
+
+AttachmentType = Literal["image", "video", "audio", "document"]
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm"}
+ALLOWED_AUDIO_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aac"}
+ALLOWED_DOCUMENT_EXTENSIONS = {
+    ".pdf",
+    ".txt",
+    ".md",
+    ".csv",
+    ".doc",
+    ".docx",
+    ".ppt",
+    ".pptx",
+}
+
+ALLOWED_IMAGE_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+}
+ALLOWED_MEDIA_MIME_TYPES = ALLOWED_IMAGE_MIME_TYPES | {
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/wav",
+    "audio/aac",
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/octet-stream",
+}
+
+
+def resolve_upload_dir() -> Path:
+    upload_path = Path(settings.UPLOAD_DIR)
+    if not upload_path.is_absolute():
+        upload_path = BASE_DIR / upload_path
+    upload_path.mkdir(parents=True, exist_ok=True)
+    return upload_path
+
+
+def resolve_chunks_dir() -> Path:
+    chunks_dir = resolve_upload_dir() / "_chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    return chunks_dir
+
+
+def chunk_file_path(session_id: str) -> Path:
+    return resolve_chunks_dir() / f"{session_id}.part"
+
+
+def is_cloudinary_configured() -> bool:
+    return bool(
+        settings.CLOUDINARY_CLOUD_NAME
+        and settings.CLOUDINARY_API_KEY
+        and settings.CLOUDINARY_API_SECRET
+    )
+
+
+def validate_media_metadata(
+    filename: str,
+    content_type: str | None = None,
+    images_only: bool = False,
+) -> tuple[str, AttachmentType]:
+    """Validate file extension and MIME type and classify attachment type."""
+    if not filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file name.",
+        )
+
+    suffix = Path(filename).suffix.lower()
+    if suffix in ALLOWED_IMAGE_EXTENSIONS:
+        kind: AttachmentType = "image"
+    elif not images_only and suffix in ALLOWED_VIDEO_EXTENSIONS:
+        kind = "video"
+    elif not images_only and suffix in ALLOWED_AUDIO_EXTENSIONS:
+        kind = "audio"
+    elif not images_only and suffix in ALLOWED_DOCUMENT_EXTENSIONS:
+        kind = "document"
+    else:
+        allowed_desc = (
+            "jpg, jpeg, png, webp, gif"
+            if images_only
+            else "images (jpg/png/webp/gif), video (mp4/mov/webm), audio (mp3/m4a/wav), or docs (pdf/txt/md/csv/docx/pptx)"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file format '{suffix}'. Allowed: {allowed_desc}.",
+        )
+
+    if content_type:
+        ct = content_type.lower().split(";")[0].strip()
+        allowed_mimes = ALLOWED_IMAGE_MIME_TYPES if images_only else ALLOWED_MEDIA_MIME_TYPES
+        if ct not in allowed_mimes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported MIME type '{ct}'.",
+            )
+
+    return suffix, kind
+
+
+def build_cloudinary_signature(params: Dict[str, str]) -> str:
+    """Compute SHA-1 signature expected by Cloudinary signed upload API."""
+    filtered = {k: v for k, v in params.items() if v is not None and v != ""}
+    serialized = "&".join(f"{k}={filtered[k]}" for k in sorted(filtered))
+    to_sign = f"{serialized}{settings.CLOUDINARY_API_SECRET}"
+    return hashlib.sha1(to_sign.encode("utf-8")).hexdigest()
+
+
+def create_signed_upload_params(
+    folder: str = "blogram/posts",
+    resource_type: Literal["image", "video", "raw", "auto"] = "auto",
+) -> dict:
+    if not is_cloudinary_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloudinary is not configured on the server.",
+        )
+    timestamp = str(int(time.time()))
+    params = {"folder": folder, "timestamp": timestamp}
+    signature = build_cloudinary_signature(params)
+    return {
+        "cloud_name": settings.CLOUDINARY_CLOUD_NAME,
+        "api_key": settings.CLOUDINARY_API_KEY,
+        "timestamp": int(timestamp),
+        "folder": folder,
+        "resource_type": resource_type,
+        "signature": signature,
+        "upload_url": f"https://api.cloudinary.com/v1_1/{settings.CLOUDINARY_CLOUD_NAME}/{resource_type}/upload",
+        "supports_chunked_resumable": True,
+        "recommended_chunk_bytes": 5 * 1024 * 1024,
+    }
+
+
+def _cloudinary_resource_type(kind: AttachmentType) -> Literal["image", "video", "raw", "auto"]:
+    if kind == "image":
+        return "image"
+    if kind in {"video", "audio"}:
+        return "video"
+    return "raw"
+
+
+async def _upload_bytes_to_cloudinary(
+    data: bytes,
+    filename: str,
+    content_type: str | None,
+    folder: str,
+    resource_type: Literal["image", "video", "raw", "auto"] = "auto",
+) -> str:
+    signed = create_signed_upload_params(folder=folder, resource_type=resource_type)
+    total_bytes = len(data)
+    chunk_limit = 5 * 1024 * 1024  # 5MB Cloudinary chunk threshold
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        if total_bytes <= chunk_limit:
+            form_data = {
+                "api_key": signed["api_key"],
+                "timestamp": str(signed["timestamp"]),
+                "folder": signed["folder"],
+                "signature": signed["signature"],
+            }
+            files = {"file": (filename, data, content_type or "application/octet-stream")}
+            response = await client.post(signed["upload_url"], data=form_data, files=files)
+        else:
+            upload_id = uuid4().hex
+            response = None
+            for start in range(0, total_bytes, chunk_limit):
+                end = min(start + chunk_limit, total_bytes) - 1
+                chunk = data[start : end + 1]
+                form_data = {
+                    "api_key": signed["api_key"],
+                    "timestamp": str(signed["timestamp"]),
+                    "folder": signed["folder"],
+                    "signature": signed["signature"],
+                }
+                files = {"file": (filename, chunk, content_type or "application/octet-stream")}
+                headers = {
+                    "X-Unique-Upload-Id": upload_id,
+                    "Content-Range": f"bytes {start}-{end}/{total_bytes}",
+                }
+                response = await client.post(
+                    signed["upload_url"], data=form_data, files=files, headers=headers
+                )
+                if response.status_code >= 400:
+                    break
+
+    if response is None or response.status_code >= 400:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to upload media to cloud storage.",
+        )
+
+    payload = response.json()
+    secure_url = payload.get("secure_url") or payload.get("url")
+    if not secure_url:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Cloud storage returned no media URL.",
+        )
+    return str(secure_url)
+
+
+async def save_uploaded_media(
+    file: UploadFile,
+    folder: str = "blogram/posts",
+    images_only: bool = False,
+) -> dict:
+    """Validate and store a single media/document file, returning AttachmentItem dict."""
+    if not file or not file.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid upload file.",
+        )
+
+    suffix, kind = validate_media_metadata(
+        file.filename, file.content_type, images_only=images_only
+    )
+
+    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+    data = await file.read()
+    if len(data) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds {settings.MAX_UPLOAD_MB}MB size limit. Use resumable upload for larger files.",
+        )
+
+    safe_filename = f"{uuid4().hex}{suffix}"
+    if is_cloudinary_configured():
+        url = await _upload_bytes_to_cloudinary(
+            data=data,
+            filename=safe_filename,
+            content_type=file.content_type,
+            folder=folder,
+            resource_type=_cloudinary_resource_type(kind),
+        )
+    else:
+        target = resolve_upload_dir() / safe_filename
+        target.write_bytes(data)
+        url = f"/uploads/{safe_filename}"
+
+    return {
+        "url": url,
+        "type": kind,
+        "name": Path(file.filename).name[:180],
+        "mime_type": file.content_type or "application/octet-stream",
+        "size": len(data),
+    }
+
+
+async def save_uploaded_image(
+    image: UploadFile, folder: str = "blogram/posts"
+) -> str:
+    """Validate and save an uploaded image and return its URL."""
+    attachment = await save_uploaded_media(image, folder=folder, images_only=True)
+    return attachment["url"]
+
+
+async def finalize_resumable_file(
+    part_path: Path,
+    original_filename: str,
+    mime_type: str,
+    folder: str,
+) -> dict:
+    """Finalize an assembled chunked `.part` file into Cloudinary or local `/uploads`."""
+    suffix, kind = validate_media_metadata(original_filename, mime_type, images_only=False)
+    size = part_path.stat().st_size
+    safe_filename = f"{uuid4().hex}{suffix}"
+
+    if is_cloudinary_configured():
+        data = part_path.read_bytes()
+        url = await _upload_bytes_to_cloudinary(
+            data=data,
+            filename=safe_filename,
+            content_type=mime_type,
+            folder=folder,
+            resource_type=_cloudinary_resource_type(kind),
+        )
+        part_path.unlink(missing_ok=True)
+    else:
+        target = resolve_upload_dir() / safe_filename
+        shutil.move(str(part_path), str(target))
+        url = f"/uploads/{safe_filename}"
+
+    return {
+        "url": url,
+        "type": kind,
+        "name": Path(original_filename).name[:180],
+        "mime_type": mime_type,
+        "size": size,
+    }

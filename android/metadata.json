@@ -1,0 +1,6 @@
+{
+  "name": "BlogIn Feed",
+  "description": "Standalone editorial Android client for your BlogIn FastAPI backend with Follow/Unfollow network management, configurable API URL, and free Python hosting guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,60 +1,224 @@
-from pydantic import BaseModel
-from typing import List, Optional
+from datetime import datetime
+from typing import List, Literal, Optional
 
-class PostCreate(BaseModel):
-    title: str
-    content: str
-    published: bool = True
-    ratings: Optional[int] = 0
-    image_url:Optional[str] = None
-    hashtags: Optional[str] = None
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+
+PostType = Literal["insight", "showcase", "question", "opportunity", "resource"]
+PostVisibility = Literal["public", "followers"]
+OpenToStatus = Literal["collaborating", "mentoring", "hiring", "freelance", "learning", "none"]
 
 
 class UserCreate(BaseModel):
-    username: str    # Changed from user_name
-    name: str        # Added display name
-    email: str
-    password: str
-    is_private: Optional[bool] = False
-    preferred_hashtags: Optional[List[str]] = []
+    username: str = Field(..., min_length=3, max_length=64)
+    name: str = Field(..., min_length=1, max_length=100)
+    email: EmailStr
+    password: str = Field(..., min_length=6, max_length=128)
+    is_private: bool = False
+    preferred_hashtags: List[str] = Field(default_factory=list)
+    headline: Optional[str] = Field(default=None, max_length=160)
+    location: Optional[str] = Field(default=None, max_length=80)
+    open_to: Optional[OpenToStatus] = None
+    skills: List[str] = Field(default_factory=list)
+
 
 class UserLogin(BaseModel):
-    email: str
+    username: str
     password: str
 
-class CommentCreate(BaseModel):
-    content: str
 
 class TokenRefreshRequest(BaseModel):
     refresh_token: str
 
 
 class ProfileUpdate(BaseModel):
-  name: str | None = None
-  username: str | None = None
-  bio: str | None = None
-  profile_pic: str | None = None
-  is_private: bool | None = None
+    name: Optional[str] = Field(default=None, max_length=100)
+    username: Optional[str] = Field(default=None, min_length=3, max_length=64)
+    bio: Optional[str] = Field(default=None, max_length=500)
+    profile_pic: Optional[str] = None
+    is_private: Optional[bool] = None
+    headline: Optional[str] = Field(default=None, max_length=160)
+    location: Optional[str] = Field(default=None, max_length=80)
+    open_to: Optional[OpenToStatus] = None
+    website_url: Optional[str] = Field(default=None, max_length=300)
+    github_url: Optional[str] = Field(default=None, max_length=300)
+    linkedin_url: Optional[str] = Field(default=None, max_length=300)
+    skills: Optional[List[str]] = None
+    preferred_hashtags: Optional[List[str]] = None
 
-class UserResponse(BaseModel):
+
+class HashtagsUpdate(BaseModel):
+    hashtags: List[str]
+
+
+class UserProjectCreate(BaseModel):
+    title: str = Field(..., min_length=2, max_length=120)
+    summary: str = Field(..., min_length=5, max_length=1000)
+    tech_tags: List[str] = Field(default_factory=list)
+    link_url: Optional[str] = Field(default=None, max_length=300)
+
+
+class UserProjectResponse(BaseModel):
+    id: int
+    title: str
+    summary: str
+    tech_tags: List[str] = Field(default_factory=list)
+    link_url: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserSummary(BaseModel):
     id: int
     username: str
-    name: str | None = None
-    profile_pic: str | None = None
-    is_private: bool | None = False
+    name: Optional[str] = None
+    headline: Optional[str] = None
+    profile_pic: Optional[str] = None
+    is_private: bool = False
+    is_verified: bool = False
+    open_to: Optional[str] = None
 
-    class Config:
-        from_attributes = True  
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserResponse(UserSummary):
+    pass
+
+
+class UserProfileResponse(UserSummary):
+    bio: Optional[str] = None
+    location: Optional[str] = None
+    website_url: Optional[str] = None
+    github_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    skills: List[str] = Field(default_factory=list)
+    preferred_hashtags: List[str] = Field(default_factory=list)
+    followers_count: int = 0
+    following_count: int = 0
+    posts_count: int = 0
+    is_following: bool = False
+    is_requested: bool = False
+    connection_status: Optional[str] = None
+    is_blocked: bool = False
+    joined_at: Optional[datetime] = None
+    projects: List[UserProjectResponse] = Field(default_factory=list)
+
+
+class UserMeResponse(UserProfileResponse):
+    email: str
+    profile_completeness: int = 0
+
+
+class AttachmentItem(BaseModel):
+    url: str
+    type: Literal["image", "video", "audio", "document"] = "image"
+    name: Optional[str] = None
+    mime_type: Optional[str] = None
+    size: Optional[int] = None
+
+
+class PostCreate(BaseModel):
+    title: str
+    content: str
+    post_type: PostType = "insight"
+    visibility: PostVisibility = "public"
+    published: bool = True
+    ratings: int = 0
+    image_url: Optional[str] = None
+    attachments: List[AttachmentItem] = Field(default_factory=list)
+    hashtags: Optional[str] = None
+    repost_of_id: Optional[int] = None
+
+
+class PostRepostSummary(BaseModel):
+    id: int
+    title: str
+    content: str
+    post_type: str = "insight"
+    image_url: Optional[str] = None
+    attachments: List[AttachmentItem] = Field(default_factory=list)
+    hashtags: List[str] = Field(default_factory=list)
+    published_at: Optional[datetime] = None
+    user: Optional[UserSummary] = None
+
 
 class PostResponse(BaseModel):
     id: int
     title: str
     content: str
-    image_url: str | None = None
-    hashtags: str | None = None
+    post_type: str = "insight"
+    visibility: str = "public"
+    published: bool = True
+    published_at: Optional[datetime] = None
+    image_url: Optional[str] = None
+    attachments: List[AttachmentItem] = Field(default_factory=list)
+    hashtags: Optional[str] = None
+    ratings: int = 0
+    likes_count: int = 0
+    comments_count: int = 0
+    bookmarks_count: int = 0
+    reposts_count: int = 0
+    is_liked: bool = False
+    is_bookmarked: bool = False
     user_id: int
-    
-    user: UserResponse 
+    user: Optional[UserSummary] = None
+    repost_of: Optional[PostRepostSummary] = None
 
-    class Config:
-        from_attributes = True
+
+class CommentCreate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=2000)
+    parent_id: Optional[int] = None
+
+
+class CommentUpdate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=2000)
+
+
+class ResumableUploadInit(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(..., min_length=3, max_length=120)
+    total_size: int = Field(..., gt=0)
+    folder: Literal["posts", "avatars", "chat"] = "posts"
+
+
+class CommentResponse(BaseModel):
+    id: int
+    post_id: int
+    parent_id: Optional[int] = None
+    content: str
+    created_at: Optional[datetime] = None
+    author: UserSummary
+
+
+class FollowRequestInput(BaseModel):
+    kind: Literal["follow", "connect"] = "follow"
+    note: Optional[str] = Field(default=None, max_length=280)
+
+
+class FollowRequestItem(BaseModel):
+    requester: UserSummary
+    kind: str = "follow"
+    note: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class DeviceTokenCreate(BaseModel):
+    token: str = Field(..., min_length=10, max_length=512)
+    platform: Literal["android", "ios", "web"] = "android"
+
+
+class ReportCreate(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+class NotificationResponse(BaseModel):
+    id: int
+    recipient_id: int
+    actor_id: int
+    type: str
+    message: str
+    entity_id: Optional[int] = None
+    is_read: bool = False
+    created_at: Optional[datetime] = None
+    actor: Optional[UserSummary] = None

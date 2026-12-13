@@ -43,9 +43,11 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_posts_id'), 'posts', ['id'], unique=False)
-    op.drop_table('Post')
-    op.drop_table('products')
-    op.drop_table('Users')
+    if not op.get_context().as_sql:
+        existing_tables = set(sa.inspect(op.get_bind()).get_table_names())
+        for legacy_table in ('Post', 'products', 'Users'):
+            if legacy_table in existing_tables:
+                op.drop_table(legacy_table)
     # ### end Alembic commands ###
 
 
