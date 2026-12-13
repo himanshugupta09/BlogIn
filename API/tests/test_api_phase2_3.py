@@ -349,3 +349,67 @@ def test_cloudinary_url_parsing_supports_standard_and_single_slash():
     assert s2.CLOUDINARY_API_KEY == "12345"
     assert s2.CLOUDINARY_API_SECRET == "secret99"
     assert s2.CLOUDINARY_CLOUD_NAME == "mycloud"
+
+    s3 = Settings(
+        CLOUDINARY_CLOUD_NAME="  mycloud  ",
+        CLOUDINARY_API_KEY=" '12345' ",
+        CLOUDINARY_API_SECRET=' "secret99" ',
+    )
+    assert s3.CLOUDINARY_CLOUD_NAME == "mycloud"
+    assert s3.CLOUDINARY_API_KEY == "12345"
+    assert s3.CLOUDINARY_API_SECRET == "secret99"
+
+
+def test_firebase_service_long_base64_payload_avoids_enametoolong():
+    import base64
+    import json
+
+    from app.core import firebase_service
+
+    long_sample = {
+        "type": "service_account",
+        "project_id": "blogin-e6f42",
+        "private_key": "x" * 600,
+    }
+    encoded = base64.b64encode(json.dumps(long_sample).encode("utf-8")).decode("utf-8")
+    assert len(encoded) > 255
+    assert firebase_service._parse_service_account_payload(encoded) == long_sample
+
+
+@pytest.mark.asyncio
+async def test_cloudinary_502_surfaces_safe_error_message(client, monkeypatch):
+    import httpx
+    from app.core.config import settings
+
+    u = (await signup_user(client, "err502", "err502@example.com")).json()
+    h = auth_headers(u["access_token"])
+
+    monkeypatch.setattr(settings, "CLOUDINARY_CLOUD_NAME", "demo")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_KEY", "test_key_123")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_SECRET", "super_secret_xyz")
+
+    class FakeErrResponse:
+        status_code = 401
+        text = '{"error":{"message":"Invalid Signature with super_secret_xyz"}}'
+
+        def json(self):
+            return {"error": {"message": "Invalid Signature with super_secret_xyz"}}
+
+    orig_post = httpx.AsyncClient.post
+
+    async def fake_post(self, url, *args, **kwargs):
+        if "cloudinary.com" in str(url):
+            return FakeErrResponse()
+        return await orig_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    res = await client.post(
+        "/media/upload?folder=posts",
+        headers=h,
+        files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+    )
+    assert res.status_code == 502
+    detail = res.json()["detail"]
+    assert "Cloudinary HTTP 401" in detail
+    assert "super_secret_xyz" not in detail

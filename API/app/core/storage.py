@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import shutil
 import time
 from pathlib import Path
@@ -9,6 +10,8 @@ import httpx
 from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import BASE_DIR, settings
+
+logger = logging.getLogger(__name__)
 
 AttachmentType = Literal["image", "video", "audio", "document"]
 
@@ -163,6 +166,29 @@ def _cloudinary_resource_type(kind: AttachmentType) -> Literal["image", "video",
     return "raw"
 
 
+def _extract_cloudinary_error(response: httpx.Response) -> str:
+    """Extract a concise, secret-redacted error message from a failed Cloudinary response."""
+    msg = ""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "")
+            elif err:
+                msg = str(err)
+    except Exception:
+        msg = ""
+
+    if not msg:
+        msg = (getattr(response, "text", "") or "").strip()[:200]
+
+    for secret in (settings.CLOUDINARY_API_SECRET, settings.CLOUDINARY_API_KEY):
+        if secret:
+            msg = msg.replace(secret, "[REDACTED]")
+    return msg.strip()[:220]
+
+
 async def _upload_bytes_to_cloudinary(
     data: bytes,
     filename: str,
@@ -173,44 +199,61 @@ async def _upload_bytes_to_cloudinary(
     signed = create_signed_upload_params(folder=folder, resource_type=resource_type)
     total_bytes = len(data)
     chunk_limit = 5 * 1024 * 1024  # 5MB Cloudinary chunk threshold
+    form_data = {
+        "api_key": signed["api_key"],
+        "timestamp": str(signed["timestamp"]),
+        "folder": signed["folder"],
+        "signature": signed["signature"],
+    }
+    mime = content_type or "application/octet-stream"
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        if total_bytes <= chunk_limit:
-            form_data = {
-                "api_key": signed["api_key"],
-                "timestamp": str(signed["timestamp"]),
-                "folder": signed["folder"],
-                "signature": signed["signature"],
-            }
-            files = {"file": (filename, data, content_type or "application/octet-stream")}
-            response = await client.post(signed["upload_url"], data=form_data, files=files)
-        else:
-            upload_id = uuid4().hex
-            response = None
-            for start in range(0, total_bytes, chunk_limit):
-                end = min(start + chunk_limit, total_bytes) - 1
-                chunk = data[start : end + 1]
-                form_data = {
-                    "api_key": signed["api_key"],
-                    "timestamp": str(signed["timestamp"]),
-                    "folder": signed["folder"],
-                    "signature": signed["signature"],
-                }
-                files = {"file": (filename, chunk, content_type or "application/octet-stream")}
-                headers = {
-                    "X-Unique-Upload-Id": upload_id,
-                    "Content-Range": f"bytes {start}-{end}/{total_bytes}",
-                }
-                response = await client.post(
-                    signed["upload_url"], data=form_data, files=files, headers=headers
-                )
-                if response.status_code >= 400:
-                    break
-
-    if response is None or response.status_code >= 400:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+            if total_bytes <= chunk_limit:
+                files = {"file": (filename, data, mime)}
+                response = await client.post(signed["upload_url"], data=form_data, files=files)
+            else:
+                upload_id = uuid4().hex
+                response = None
+                for start in range(0, total_bytes, chunk_limit):
+                    end = min(start + chunk_limit, total_bytes) - 1
+                    chunk = data[start : end + 1]
+                    files = {"file": (filename, chunk, mime)}
+                    headers = {
+                        "X-Unique-Upload-Id": upload_id,
+                        "Content-Range": f"bytes {start}-{end}/{total_bytes}",
+                    }
+                    response = await client.post(
+                        signed["upload_url"], data=form_data, files=files, headers=headers
+                    )
+                    if response.status_code >= 400:
+                        break
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Cloudinary connection error (cloud=%s, resource_type=%s): %s",
+            settings.CLOUDINARY_CLOUD_NAME,
+            resource_type,
+            exc,
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to upload media to cloud storage.",
+            detail=f"Failed to connect to cloud storage: {type(exc).__name__}.",
+        ) from exc
+
+    if response is None or response.status_code >= 400:
+        err_msg = _extract_cloudinary_error(response) if response is not None else "No response"
+        status_code = response.status_code if response is not None else 0
+        logger.warning(
+            "Cloudinary upload failed (HTTP %s, cloud=%s, resource_type=%s): %s",
+            status_code,
+            settings.CLOUDINARY_CLOUD_NAME,
+            resource_type,
+            err_msg,
+        )
+        detail = f"Failed to upload media to cloud storage (Cloudinary HTTP {status_code}: {err_msg})." if err_msg else f"Failed to upload media to cloud storage (Cloudinary HTTP {status_code})."
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=detail,
         )
 
     payload = response.json()

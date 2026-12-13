@@ -37,20 +37,31 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _populate_cloudinary_from_url(self) -> "Settings":
+        def _clean(val: str | None) -> str | None:
+            if val is None:
+                return None
+            cleaned = val.strip().strip('"').strip("'").strip()
+            return cleaned or None
+
+        self.CLOUDINARY_URL = _clean(self.CLOUDINARY_URL)
+        self.CLOUDINARY_CLOUD_NAME = _clean(self.CLOUDINARY_CLOUD_NAME)
+        self.CLOUDINARY_API_KEY = _clean(self.CLOUDINARY_API_KEY)
+        self.CLOUDINARY_API_SECRET = _clean(self.CLOUDINARY_API_SECRET)
+
         if self.CLOUDINARY_URL and not (
             self.CLOUDINARY_CLOUD_NAME
             and self.CLOUDINARY_API_KEY
             and self.CLOUDINARY_API_SECRET
         ):
-            raw = self.CLOUDINARY_URL.strip()
-            normalized = raw.replace("cloudinary://", "cloudinary://", 1)
+            raw = self.CLOUDINARY_URL
+            normalized = raw
             if normalized.startswith("cloudinary:/") and not normalized.startswith("cloudinary://"):
                 normalized = normalized.replace("cloudinary:/", "cloudinary://", 1)
             parsed = urlparse(normalized)
             if parsed.scheme == "cloudinary":
-                self.CLOUDINARY_API_KEY = self.CLOUDINARY_API_KEY or parsed.username
-                self.CLOUDINARY_API_SECRET = self.CLOUDINARY_API_SECRET or parsed.password
-                self.CLOUDINARY_CLOUD_NAME = self.CLOUDINARY_CLOUD_NAME or parsed.hostname
+                self.CLOUDINARY_API_KEY = self.CLOUDINARY_API_KEY or _clean(parsed.username)
+                self.CLOUDINARY_API_SECRET = self.CLOUDINARY_API_SECRET or _clean(parsed.password)
+                self.CLOUDINARY_CLOUD_NAME = self.CLOUDINARY_CLOUD_NAME or _clean(parsed.hostname)
         return self
 
     model_config = SettingsConfigDict(

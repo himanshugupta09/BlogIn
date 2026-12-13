@@ -17,14 +17,26 @@ _firebase_app: Optional[firebase_admin.App] = None
 
 def _parse_service_account_payload(raw: str) -> dict:
     trimmed = raw.strip()
+    if (
+        len(trimmed) >= 2
+        and trimmed[0] == trimmed[-1]
+        and trimmed[0] in {'"', "'"}
+    ):
+        trimmed = trimmed[1:-1].strip()
+
     if trimmed.startswith("{"):
         return json.loads(trimmed)
 
-    path = Path(trimmed)
-    if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+    # Check base64/path safely: long base64 strings exceed OS filename limits
+    # (Errno 36 ENAMETOOLONG on Linux) when passed to Path.is_file().
+    if len(trimmed) < 255 and "\n" not in trimmed and "\r" not in trimmed:
+        try:
+            path = Path(trimmed)
+            if path.is_file():
+                return json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
 
-    # Allow base64-encoded JSON in PaaS secret variables
     decoded = base64.b64decode(trimmed).decode("utf-8")
     return json.loads(decoded)
 
