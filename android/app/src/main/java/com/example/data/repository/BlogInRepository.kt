@@ -27,6 +27,7 @@ import com.example.data.model.FollowStatus
 import com.example.data.model.HashtagsUpdateRequestDto
 import com.example.data.model.IncomingFollowRequest
 import com.example.data.model.LoginRequestDto
+import com.example.data.model.OpenToOptions
 import com.example.data.model.PostComment
 import com.example.data.model.PostDto
 import com.example.data.model.PostRepostDto
@@ -63,6 +64,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import retrofit2.HttpException
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
@@ -368,7 +371,7 @@ class BlogInRepository(
                 tab = tab.apiValue,
                 hashtag = hashtag?.takeIf { it.isNotBlank() },
                 postType = postType?.apiValue,
-                authorOpenTo = authorOpenTo?.takeIf { it.isNotBlank() },
+                authorOpenTo = OpenToOptions.toWire(authorOpenTo),
                 query = query?.takeIf { it.isNotBlank() },
                 cursor = cursor,
                 offset = offset,
@@ -942,7 +945,7 @@ class BlogInRepository(
             val session = syncRuntimeCredentials()
             val existing = database.creatorDao().getAllCreatorsSnapshot().associateBy { it.id }
             val res = api.getExplorePeople(
-                openTo = openTo?.takeIf { it.isNotBlank() },
+                openTo = OpenToOptions.toWire(openTo),
                 skill = skill?.takeIf { it.isNotBlank() },
                 hashtag = hashtag?.takeIf { it.isNotBlank() },
                 query = query?.takeIf { it.isNotBlank() }
@@ -1258,11 +1261,44 @@ class BlogInRepository(
     }
 
     companion object {
+        private fun extractDetailMessage(rawBody: String): String? {
+            if (rawBody.isBlank()) return null
+            runCatching {
+                val json = JSONObject(rawBody)
+                val rawDetail = json.opt("detail")
+                when (rawDetail) {
+                    is String -> rawDetail.takeIf { it.isNotBlank() }?.let { return it }
+                    is JSONArray -> {
+                        val parts = buildList {
+                            for (i in 0 until minOf(rawDetail.length(), 3)) {
+                                val item = rawDetail.optJSONObject(i) ?: continue
+                                val msg = item.optString("msg").takeIf { it.isNotBlank() } ?: continue
+                                val locArr = item.optJSONArray("loc")
+                                val loc = buildList {
+                                    if (locArr != null) {
+                                        for (j in 0 until locArr.length()) {
+                                            val seg = locArr.optString(j)
+                                            if (seg.isNotBlank() && seg != "body" && seg != "query") {
+                                                add(seg)
+                                            }
+                                        }
+                                    }
+                                }.joinToString(".")
+                                add(if (loc.isNotBlank()) "$loc: $msg" else msg)
+                            }
+                        }
+                        if (parts.isNotEmpty()) return parts.joinToString("; ")
+                    }
+                }
+            }
+            return Regex("\"detail\"\\s*:\\s*\"([^\"]+)\"").find(rawBody)?.groupValues?.getOrNull(1)
+        }
+
         fun formatApiError(error: Throwable): String = when (error) {
             is HttpException -> {
                 val code = error.code()
                 val rawBody = runCatching { error.response()?.errorBody()?.string() }.getOrNull().orEmpty()
-                val detail = Regex("\"detail\"\\s*:\\s*\"([^\"]+)\"").find(rawBody)?.groupValues?.getOrNull(1)
+                val detail = extractDetailMessage(rawBody)
                 when {
                     !detail.isNullOrBlank() -> "HTTP $code: $detail"
                     code == 401 -> "HTTP 401: Session expired. Please sign in again."

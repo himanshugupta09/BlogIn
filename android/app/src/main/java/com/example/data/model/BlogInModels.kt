@@ -46,6 +46,46 @@ object OpenToOptions {
         "Feedback",
         "Freelance"
     )
+
+    private val labelToWire = mapOf(
+        "collaborating" to "collaborating",
+        "hiring" to "hiring",
+        "open to work" to "open_to_work",
+        "open_to_work" to "open_to_work",
+        "mentoring" to "mentoring",
+        "feedback" to "feedback",
+        "freelance" to "freelance",
+        "learning" to "learning",
+        "none" to "none"
+    )
+
+    private val wireToLabel = mapOf(
+        "collaborating" to "Collaborating",
+        "hiring" to "Hiring",
+        "open_to_work" to "Open to work",
+        "mentoring" to "Mentoring",
+        "feedback" to "Feedback",
+        "freelance" to "Freelance",
+        "learning" to "Learning"
+    )
+
+    fun toWire(value: String?): String? {
+        val cleaned = value?.trim()?.lowercase()?.replace('_', ' ')?.replace('-', ' ')
+            ?.replace(Regex("\\s+"), " ")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return labelToWire[cleaned] ?: cleaned.replace(' ', '_')
+    }
+
+    fun toLabel(value: String?): String {
+        val wire = toWire(value) ?: return ""
+        return wireToLabel[wire] ?: value.orEmpty()
+    }
+
+    fun matches(a: String?, b: String?): Boolean {
+        val wa = toWire(a)
+        val wb = toWire(b)
+        return wa != null && wa == wb
+    }
 }
 
 object SuggestedNicheTags {

@@ -293,7 +293,7 @@ fun AuthOnboardingScreen(
                             OutlinedTextField(
                                 value = usernameOrEmail,
                                 onValueChange = { usernameOrEmail = it },
-                                label = { Text("Username (e.g. craft_builder)") },
+                                label = { Text("Username (min 3 chars, e.g. craft_builder)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -332,7 +332,7 @@ fun AuthOnboardingScreen(
 
                             Button(
                                 onClick = { signupStep = 2 },
-                                enabled = usernameOrEmail.isNotBlank() && displayName.isNotBlank() && email.contains("@") && password.length >= 6,
+                                enabled = usernameOrEmail.trim().length >= 3 && displayName.isNotBlank() && email.trim().contains("@") && password.length >= 6,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("signup_next_step_btn")
@@ -376,9 +376,10 @@ fun AuthOnboardingScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 OpenToOptions.all.forEach { option ->
+                                    val isChosen = OpenToOptions.matches(selectedOpenTo, option)
                                     FilterChip(
-                                        selected = selectedOpenTo == option,
-                                        onClick = { selectedOpenTo = if (selectedOpenTo == option) null else option },
+                                        selected = isChosen,
+                                        onClick = { selectedOpenTo = if (isChosen) null else option },
                                         label = { Text(option) }
                                     )
                                 }
@@ -438,7 +439,7 @@ fun AuthOnboardingScreen(
                                                 preferredHashtags = selectedHashtags.toList(),
                                                 headline = headline.trim().takeIf { it.isNotBlank() },
                                                 location = location.trim().takeIf { it.isNotBlank() },
-                                                openTo = selectedOpenTo,
+                                                openTo = OpenToOptions.toWire(selectedOpenTo),
                                                 skills = skills
                                             )
                                         )

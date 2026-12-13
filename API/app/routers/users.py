@@ -91,8 +91,10 @@ async def _update_my_profile(
         current_user.headline = profile_data.headline
     if profile_data.location is not None:
         current_user.location = profile_data.location
-    if profile_data.open_to is not None:
-        current_user.open_to = profile_data.open_to
+    if "open_to" in profile_data.model_fields_set:
+        current_user.open_to = (
+            None if profile_data.open_to in (None, "none") else profile_data.open_to
+        )
     if profile_data.website_url is not None:
         current_user.website_url = profile_data.website_url
     if profile_data.github_url is not None:

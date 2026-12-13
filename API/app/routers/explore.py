@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import get_optional_current_user
 from app.database import get_db
 from app.models import Post, User
+from app.schema import normalize_open_to
 from app.services.serializers import (
     get_accepted_following_ids,
     get_blocked_user_ids,
@@ -99,7 +100,9 @@ async def discover_people(
         stmt = stmt.where(~User.id.in_(excluded_ids))
 
     if open_to and open_to.lower() != "all":
-        stmt = stmt.where(User.open_to == open_to.strip().lower())
+        normalized_open_to = normalize_open_to(open_to)
+        if normalized_open_to:
+            stmt = stmt.where(User.open_to == normalized_open_to)
 
     if hashtag and hashtag.strip():
         clean_tag = hashtag.strip().lstrip("#")

@@ -79,6 +79,7 @@ import com.example.R
 import com.example.data.model.AttachmentItem
 import com.example.data.model.FeedPost
 import com.example.data.model.FollowStatus
+import com.example.data.model.OpenToOptions
 import com.example.data.model.PostType
 import com.example.data.model.RepostSummary
 
@@ -153,7 +154,7 @@ fun OpenToPill(openTo: String, modifier: Modifier = Modifier) {
         modifier = modifier
     ) {
         Text(
-            text = openTo,
+            text = OpenToOptions.toLabel(openTo),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

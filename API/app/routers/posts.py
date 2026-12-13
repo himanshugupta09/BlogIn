@@ -31,7 +31,13 @@ from app.models import (
     likes_table,
     utcnow,
 )
-from app.schema import AttachmentItem, CommentCreate, CommentUpdate, ReportCreate
+from app.schema import (
+    AttachmentItem,
+    CommentCreate,
+    CommentUpdate,
+    ReportCreate,
+    normalize_open_to,
+)
 from app.services.push_dispatcher import (
     dispatch_push_and_firestore_event,
     fetch_user_device_tokens,
@@ -144,7 +150,9 @@ async def get_posts(
         stmt = stmt.where(Post.post_type == post_type.strip().lower())
 
     if author_open_to and author_open_to.lower() != "all":
-        stmt = stmt.where(User.open_to == author_open_to.strip().lower())
+        normalized_open_to = normalize_open_to(author_open_to)
+        if normalized_open_to:
+            stmt = stmt.where(User.open_to == normalized_open_to)
 
     if q and q.strip():
         pattern = f"%{q.strip()}%"

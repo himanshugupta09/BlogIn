@@ -144,6 +144,67 @@ async def test_explore_people_and_open_to_feed_filter(client):
 
 
 @pytest.mark.asyncio
+async def test_android_display_label_open_to_normalization_on_signup_and_filter(client):
+    # Matches exact payload values sent by the Android APK's OpenToOptions
+    s1 = await client.post(
+        "/auth/signup",
+        json={
+            "username": "  apk_builder  ",
+            "name": "APK Builder",
+            "email": "apkbuilder@example.com",
+            "password": "password123",
+            "open_to": "Collaborating",
+            "preferred_hashtags": ["android", "fastapi"],
+            "skills": ["Kotlin"],
+        },
+    )
+    assert s1.status_code == 201
+    u1 = s1.json()
+    assert u1["user"]["username"] == "apk_builder"
+    assert u1["user"]["open_to"] == "collaborating"
+
+    s2 = await client.post(
+        "/auth/signup",
+        json={
+            "username": "work_seeker",
+            "name": "Work Seeker",
+            "email": "workseeker@example.com",
+            "password": "password123",
+            "open_to": "Open to work",
+        },
+    )
+    assert s2.status_code == 201
+    assert s2.json()["user"]["open_to"] == "open_to_work"
+
+    h1 = auth_headers(u1["access_token"])
+    h2 = auth_headers(s2.json()["access_token"])
+
+    # Profile update accepts display label and empty string (cleared toggle)
+    fb_upd = await client.put("/users/me/profile", headers=h1, json={"open_to": "Feedback"})
+    assert fb_upd.status_code == 200
+    assert fb_upd.json()["user"]["open_to"] == "feedback"
+
+    clear_upd = await client.put("/users/me/profile", headers=h1, json={"open_to": ""})
+    assert clear_upd.status_code == 200
+    assert clear_upd.json()["user"]["open_to"] is None
+
+    # Explore filter matches using Android display label
+    people = await client.get("/explore/people?open_to=Open+to+work", headers=h1)
+    assert people.status_code == 200
+    assert [p["username"] for p in people.json()["people"]] == ["work_seeker"]
+
+    # Author feed filter matches using display label
+    await client.post(
+        "/posts/",
+        headers=h2,
+        data={"title": "Looking for Kotlin Roles", "content": "Open for mobile roles"},
+    )
+    feed = await client.get("/posts/?author_open_to=Open+to+work", headers=h1)
+    assert feed.status_code == 200
+    assert [p["title"] for p in feed.json()["data"]] == ["Looking for Kotlin Roles"]
+
+
+@pytest.mark.asyncio
 async def test_firebase_token_devices_chat_notify_and_push_wiring(client, monkeypatch):
     u1 = (await signup_user(client, "chat_alice", "chatalice@example.com")).json()
     u2 = (await signup_user(client, "chat_bob", "chatbob@example.com")).json()

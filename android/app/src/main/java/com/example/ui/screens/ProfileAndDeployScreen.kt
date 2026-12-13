@@ -722,9 +722,10 @@ private fun EditCraftProfileDialog(
                     Text("Open To", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OpenToOptions.all.forEach { option ->
+                            val isChosen = OpenToOptions.matches(openTo, option)
                             FilterChip(
-                                selected = openTo == option,
-                                onClick = { openTo = if (openTo == option) "" else option },
+                                selected = isChosen,
+                                onClick = { openTo = if (isChosen) "" else option },
                                 label = { Text(option) }
                             )
                         }
@@ -765,7 +766,7 @@ private fun EditCraftProfileDialog(
                             headline = headline.trim(),
                             bio = bio.trim(),
                             location = location.trim(),
-                            openTo = openTo.trim().takeIf { it.isNotBlank() },
+                            openTo = OpenToOptions.toWire(openTo) ?: "none",
                             websiteUrl = website.trim().takeIf { it.isNotBlank() },
                             githubUrl = github.trim().takeIf { it.isNotBlank() },
                             linkedinUrl = linkedin.trim().takeIf { it.isNotBlank() },
