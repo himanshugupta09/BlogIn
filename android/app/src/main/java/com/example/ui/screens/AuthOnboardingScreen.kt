@@ -528,11 +528,11 @@ fun ServerConfigDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AssistChip(
                         onClick = { urlInput = SessionConfig.DEFAULT_BASE_URL },
-                        label = { Text("Emulator :8000") }
+                        label = { Text("Render Prod") }
                     )
                     AssistChip(
-                        onClick = { urlInput = "https://your-space.hf.space" },
-                        label = { Text("HF Space") }
+                        onClick = { urlInput = SessionConfig.EMULATOR_BASE_URL },
+                        label = { Text("Emulator :8000") }
                     )
                 }
 

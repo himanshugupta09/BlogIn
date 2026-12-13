@@ -558,8 +558,8 @@ private fun ServerAndFreeDeploySection(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AssistChip(onClick = { urlInput = SessionConfig.DEFAULT_BASE_URL }, label = { Text("Emulator :8000") })
-                    AssistChip(onClick = { urlInput = "https://your-space.hf.space" }, label = { Text("HF Space") })
+                    AssistChip(onClick = { urlInput = SessionConfig.DEFAULT_BASE_URL }, label = { Text("Render Prod") })
+                    AssistChip(onClick = { urlInput = SessionConfig.EMULATOR_BASE_URL }, label = { Text("Emulator :8000") })
                 }
                 Button(
                     onClick = { onSaveAndCheckHealth(urlInput) },
