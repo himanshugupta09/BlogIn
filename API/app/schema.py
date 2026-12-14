@@ -162,6 +162,7 @@ class UserProfileResponse(UserSummary):
 class UserMeResponse(UserProfileResponse):
     email: str
     profile_completeness: int = 0
+    is_server_admin: bool = False
 
 
 class AttachmentItem(BaseModel):
@@ -194,6 +195,7 @@ class PostRepostSummary(BaseModel):
     attachments: List[AttachmentItem] = Field(default_factory=list)
     hashtags: List[str] = Field(default_factory=list)
     published_at: Optional[datetime] = None
+    share_url: Optional[str] = None
     user: Optional[UserSummary] = None
 
 
@@ -215,6 +217,7 @@ class PostResponse(BaseModel):
     reposts_count: int = 0
     is_liked: bool = False
     is_bookmarked: bool = False
+    share_url: Optional[str] = None
     user_id: int
     user: Optional[UserSummary] = None
     repost_of: Optional[PostRepostSummary] = None

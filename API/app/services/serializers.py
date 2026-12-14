@@ -5,6 +5,7 @@ from typing import Iterable, List, Optional, Tuple
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models import (
     Post,
     User,
@@ -230,6 +231,9 @@ async def build_user_profile_dict(
         data["profile_completeness"] = compute_profile_completeness(
             target, projects_count=len(projects)
         )
+        data["is_server_admin"] = (
+            (target.email or "").strip().lower() in settings.admin_emails_set
+        )
 
     return data
 
@@ -261,6 +265,10 @@ async def get_accepted_following_ids(db: AsyncSession, viewer_id: int) -> set[in
     return {row[0] for row in res.all()}
 
 
+def build_post_share_url(post_id: int) -> str:
+    return f"{settings.public_base_url}/p/{post_id}"
+
+
 def _normalize_post_attachments(post: Post) -> list[dict]:
     raw = getattr(post, "attachments", None)
     if isinstance(raw, list) and len(raw) > 0:
@@ -290,6 +298,7 @@ def _serialize_repost(repost: Optional[Post]) -> Optional[dict]:
         "attachments": _normalize_post_attachments(repost),
         "hashtags": parse_hashtags_list(repost.hashtags),
         "published_at": repost.published_at,
+        "share_url": build_post_share_url(repost.id),
         "user": user_to_summary(repost.user),
     }
 
@@ -348,6 +357,7 @@ async def hydrate_posts(
                 "reposts_count": int(p.reposts_count or 0),
                 "is_liked": p.id in liked_ids,
                 "is_bookmarked": p.id in bookmarked_ids,
+                "share_url": build_post_share_url(p.id),
                 "user_id": p.user_id,
                 "user": user_to_summary(p.user),
                 "repost_of": _serialize_repost(getattr(p, "repost_of", None)),

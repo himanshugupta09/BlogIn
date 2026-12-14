@@ -22,7 +22,9 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7
-    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:8081,http://localhost:19006"
+    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:8081,http://19006"
+    PUBLIC_APP_BASE_URL: str = "https://blogram-api.onrender.com"
+    ADMIN_EMAILS: str = "himanshug092003@gmail.com"
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_MB: int = 5
     MAX_RESUMABLE_UPLOAD_MB: int = 50
@@ -85,6 +87,19 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def public_base_url(self) -> str:
+        base = (self.PUBLIC_APP_BASE_URL or "https://blogram-api.onrender.com").strip().rstrip("/")
+        return base or "https://blogram-api.onrender.com"
+
+    @property
+    def admin_emails_set(self) -> set[str]:
+        return {
+            email.strip().lower()
+            for email in (self.ADMIN_EMAILS or "").split(",")
+            if email.strip()
+        }
 
     @property
     def cors_origins_list(self) -> List[str]:

@@ -1,5 +1,7 @@
+import html
 import json
 from typing import List, Literal, Optional
+from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
@@ -14,11 +16,13 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import HTMLResponse
 from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth import get_current_user, get_optional_current_user
+from app.core.config import settings
 from app.core.storage import save_uploaded_media
 from app.database import get_db
 from app.models import (
@@ -43,6 +47,8 @@ from app.services.push_dispatcher import (
     fetch_user_device_tokens,
 )
 from app.services.serializers import (
+    _normalize_post_attachments,
+    build_post_share_url,
     can_view_private_user,
     get_accepted_following_ids,
     get_blocked_user_ids,
@@ -289,6 +295,178 @@ async def get_post_detail(
     post = await _load_visible_post_or_404(db, post_id, viewer_id)
     hydrated = await hydrate_posts(db, [post], viewer_id)
     return hydrated[0]
+
+
+def _safe_web_url(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    clean = raw.strip()
+    if clean.startswith("/uploads/") and ".." not in clean:
+        return f"{settings.public_base_url}{clean}"
+    parsed = urlparse(clean)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return clean
+    return None
+
+
+def _excerpt_text(raw: Optional[str], limit: int = 220) -> str:
+    text = " ".join((raw or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+async def _build_post_share_payload(
+    db: AsyncSession, post_id: int, viewer_id: Optional[int]
+) -> dict:
+    post = await _load_visible_post_or_404(db, post_id, viewer_id)
+    share_url = build_post_share_url(post.id)
+    author_username = post.user.username if post.user else f"member_{post.user_id}"
+    excerpt = _excerpt_text(post.content, limit=180)
+    parts = [post.title.strip()]
+    if excerpt:
+        parts.append(excerpt)
+    parts.append(f"— @{author_username} on BlogIn\n{share_url}")
+    return {
+        "post_id": post.id,
+        "share_url": share_url,
+        "deep_link": f"blogin://post/{post.id}",
+        "title": post.title,
+        "author_username": author_username,
+        "share_text": "\n\n".join(parts),
+    }
+
+
+@router.get("/posts/{post_id}/share", status_code=status.HTTP_200_OK)
+async def get_post_share_link(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """Return a canonical shareable web preview link, app deep link, and share copy for a post."""
+    viewer_id = current_user.id if current_user else None
+    return await _build_post_share_payload(db, post_id, viewer_id)
+
+
+@router.post("/posts/{post_id}/share", status_code=status.HTTP_200_OK)
+async def generate_post_share_link(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """Generate a canonical shareable link payload for a visible post."""
+    viewer_id = current_user.id if current_user else None
+    return await _build_post_share_payload(db, post_id, viewer_id)
+
+
+async def _render_shared_post_page(
+    db: AsyncSession, post_id: int, viewer_id: Optional[int]
+) -> HTMLResponse:
+    try:
+        post = await _load_visible_post_or_404(db, post_id, viewer_id)
+    except HTTPException as exc:
+        safe_msg = html.escape(str(exc.detail or "Post unavailable."))
+        unavailable_html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlogIn · Post Unavailable</title>
+<style>body{{font-family:system-ui,-apple-system,sans-serif;background:#FAF7F2;color:#1D1B18;margin:0;padding:32px;display:flex;justify-content:center}}main{{max-width:560px;width:100%;background:#fff;border:1px solid #E5DFD5;border-radius:16px;padding:28px}}</style>
+</head><body><main><h1>BlogIn</h1><p>{safe_msg}</p></main></body></html>"""
+        return HTMLResponse(content=unavailable_html, status_code=exc.status_code)
+
+    share_url = build_post_share_url(post.id)
+    deep_link = f"blogin://post/{post.id}"
+    author_name = html.escape(post.user.name or post.user.username if post.user else f"Member #{post.user_id}")
+    author_handle = html.escape(post.user.username if post.user else f"member_{post.user_id}")
+    author_headline = html.escape(post.user.headline) if post.user and post.user.headline else ""
+    safe_title = html.escape(post.title or "BlogIn Post")
+    safe_desc = html.escape(_excerpt_text(post.content, limit=200))
+    safe_body = html.escape(post.content or "").replace("\n", "<br>")
+    safe_url = html.escape(share_url, quote=True)
+    safe_deep_link = html.escape(deep_link, quote=True)
+
+    attachments = _normalize_post_attachments(post)
+    first_img = _safe_web_url(
+        next((a.get("url") for a in attachments if a.get("type") == "image"), post.image_url)
+    )
+    og_image_tag = (
+        f'<meta property="og:image" content="{html.escape(first_img, quote=True)}">'
+        if first_img
+        else ""
+    )
+
+    media_blocks = []
+    for item in attachments:
+        url = _safe_web_url(item.get("url"))
+        if not url:
+            continue
+        safe_media_url = html.escape(url, quote=True)
+        kind = item.get("type")
+        label = html.escape(str(item.get("name") or kind or "Attachment"))
+        if kind == "image":
+            media_blocks.append(f'<img src="{safe_media_url}" alt="{label}" style="width:100%;border-radius:12px;margin-top:12px;max-height:460px;object-fit:cover">')
+        elif kind == "video":
+            media_blocks.append(f'<video controls src="{safe_media_url}" style="width:100%;border-radius:12px;margin-top:12px;max-height:460px"></video>')
+        elif kind == "audio":
+            media_blocks.append(f'<audio controls src="{safe_media_url}" style="width:100%;margin-top:12px"></audio>')
+        else:
+            media_blocks.append(f'<p style="margin-top:12px"><a href="{safe_media_url}" target="_blank" rel="noopener">📎 {label}</a></p>')
+
+    tags_html = "".join(
+        f'<span style="display:inline-block;background:#F3EFE7;color:#0F6A63;padding:4px 10px;border-radius:999px;font-size:12px;margin:4px 6px 0 0">{html.escape(tag)}</span>'
+        for tag in parse_hashtags_list(post.hashtags)
+    )
+
+    page_html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{safe_title} · BlogIn</title>
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="{safe_title}">
+  <meta property="og:description" content="{safe_desc}">
+  <meta property="og:url" content="{safe_url}">
+  {og_image_tag}
+  <meta name="twitter:card" content="summary_large_image">
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background:#FAF7F2; color:#1D1B18; margin:0; padding:24px; display:flex; justify-content:center; }}
+    main {{ max-width:640px; width:100%; background:#FFFFFF; border:1px solid #E5DFD5; border-radius:18px; padding:24px; box-shadow:0 4px 20px rgba(0,0,0,0.04); }}
+    .meta {{ color:#6A645B; font-size:14px; margin-bottom:14px; }}
+    .cta {{ display:inline-block; margin-top:18px; background:#B85D3B; color:#fff; text-decoration:none; padding:10px 18px; border-radius:999px; font-weight:600; font-size:14px; }}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="meta"><strong>{author_name}</strong> · @{author_handle}{f" · {author_headline}" if author_headline else ""}</div>
+    <h1 style="margin:0 0 12px 0;font-size:24px;line-height:1.25">{safe_title}</h1>
+    <div style="font-size:16px;line-height:1.6">{safe_body}</div>
+    {''.join(media_blocks)}
+    <div style="margin-top:14px">{tags_html}</div>
+    <a class="cta" href="{safe_deep_link}">Open in BlogIn App</a>
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(content=page_html, status_code=status.HTTP_200_OK)
+
+
+@router.get("/p/{post_id}", response_class=HTMLResponse, include_in_schema=False)
+async def view_shared_post_short(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    viewer_id = current_user.id if current_user else None
+    return await _render_shared_post_page(db, post_id, viewer_id)
+
+
+@router.get("/share/posts/{post_id}", response_class=HTMLResponse, include_in_schema=False)
+async def view_shared_post_page(
+    post_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    viewer_id = current_user.id if current_user else None
+    return await _render_shared_post_page(db, post_id, viewer_id)
 
 
 def _parse_attachments_json(raw: Optional[str]) -> list[dict]:

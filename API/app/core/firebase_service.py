@@ -95,6 +95,9 @@ def send_fcm_multicast(
         notification=messaging.AndroidNotification(
             channel_id="blogram_default",
             sound="default",
+            default_sound=True,
+            default_vibrate_timings=True,
+            priority="high",
         ),
     )
     notif_cfg = messaging.Notification(title=title, body=body)

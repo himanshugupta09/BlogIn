@@ -523,3 +523,96 @@ async def test_direct_to_storage_sign_confirm_and_avatar_url(client, monkeypatch
     )
     assert r2_conf.status_code == 201
     assert r2_conf.json()["url"] == rdata["public_url"]
+
+
+@pytest.mark.asyncio
+async def test_shareable_post_link_og_page_and_server_admin_flag(client):
+    admin = (
+        await signup_user(
+            client,
+            "himanshu_admin",
+            "himanshug092003@gmail.com",
+            name="Himanshu Admin",
+        )
+    ).json()
+    normal = (
+        await signup_user(
+            client,
+            "regular_dev",
+            "regular@example.com",
+            name="Regular Dev",
+        )
+    ).json()
+
+    assert admin["user"]["is_server_admin"] is True
+    assert normal["user"]["is_server_admin"] is False
+
+    h_admin = auth_headers(admin["access_token"])
+    h_norm = auth_headers(normal["access_token"])
+
+    me_admin = (await client.get("/users/me", headers=h_admin)).json()
+    me_norm = (await client.get("/users/me", headers=h_norm)).json()
+    assert me_admin["is_server_admin"] is True
+    assert me_norm["is_server_admin"] is False
+
+    public_prof = (await client.get("/users/himanshu_admin/profile", headers=h_norm)).json()
+    assert "is_server_admin" not in public_prof
+
+    # Create public post with XSS chars + attachment and generate shareable link
+    pub_post = (
+        await client.post(
+            "/posts/",
+            headers=h_norm,
+            data={
+                "title": "Kotlin <Compose> Deep Dive",
+                "content": "Pinch to zoom & media lightbox guide",
+                "hashtags": "#Kotlin #Compose",
+                "attachments_json": json.dumps(
+                    [
+                        {
+                            "url": "https://res.cloudinary.com/demo/image/upload/v1/shot.png",
+                            "type": "image",
+                            "name": "shot.png",
+                            "mime_type": "image/png",
+                            "size": 1234,
+                        }
+                    ]
+                ),
+            },
+        )
+    ).json()
+    pid = pub_post["id"]
+    assert pub_post["share_url"].endswith(f"/p/{pid}")
+
+    share_res = await client.post(f"/posts/{pid}/share")
+    assert share_res.status_code == 200
+    sdata = share_res.json()
+    assert sdata["post_id"] == pid
+    assert sdata["share_url"].endswith(f"/p/{pid}")
+    assert sdata["deep_link"] == f"blogin://post/{pid}"
+    assert sdata["share_url"] in sdata["share_text"]
+
+    # Public OG landing page escapes script tags & exposes og:image
+    html_res = await client.get(f"/p/{pid}")
+    assert html_res.status_code == 200
+    assert "&lt;Compose&gt;" in html_res.text
+    assert 'property="og:image"' in html_res.text
+    assert f'href="blogin://post/{pid}"' in html_res.text
+
+    # Followers-only post is blocked on public /p/{id} and unauthenticated share endpoint
+    priv_post = (
+        await client.post(
+            "/posts/",
+            headers=h_norm,
+            data={
+                "title": "Secret Draft",
+                "content": "Followers only secret",
+                "visibility": "followers",
+            },
+        )
+    ).json()
+    priv_id = priv_post["id"]
+    assert (await client.post(f"/posts/{priv_id}/share")).status_code == 403
+    priv_html = await client.get(f"/p/{priv_id}")
+    assert priv_html.status_code == 403
+    assert "Secret Draft" not in priv_html.text
