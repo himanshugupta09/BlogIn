@@ -66,7 +66,7 @@ class ChatReactionRequest(BaseModel):
     conversation_id: Optional[str] = Field(default=None, max_length=160)
     room_slug: Optional[str] = Field(default=None, max_length=160)
     message_id: str = Field(..., min_length=1, max_length=160)
-    emoji: Optional[str] = Field(default=None, max_length=16)
+    emoji: Optional[str] = Field(default=None, max_length=32)
     message_preview: Optional[str] = Field(default=None, max_length=120)
 
 

@@ -16,7 +16,7 @@ service cloud.firestore {
     }
 
     function isValidReactionValue(val) {
-      return val is string && val.size() > 0 && val.size() <= 16;
+      return val is string && val.size() > 0 && val.size() <= 32;
     }
 
     function isReactionUpdate() {

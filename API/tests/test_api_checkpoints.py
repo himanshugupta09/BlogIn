@@ -730,6 +730,21 @@ async def test_dm_attachment_delete_media_destroy_and_reactions(client, monkeypa
     assert events[-1]["data"]["emoji"] == "❤️"
     assert "Reacted ❤️" in events[-1]["body"]
 
+    # Multi-codepoint ZWJ emoji reaction from keyboard also succeeds cleanly
+    zwj_res = await client.post(
+        "/chat/react",
+        headers=h_alice,
+        json={
+            "recipient_id": bob["user"]["id"],
+            "conversation_id": "1_2",
+            "message_id": "m2",
+            "emoji": "👨‍👩‍👧‍👦",
+            "message_preview": "Shipped the build!",
+        },
+    )
+    assert zwj_res.status_code == 200
+    assert events[-1]["data"]["emoji"] == "👨‍👩‍👧‍👦"
+
     # Clearing a reaction succeeds silently without pushing
     prev_len = len(events)
     clear_res = await client.post(
