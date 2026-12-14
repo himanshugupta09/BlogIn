@@ -22,6 +22,7 @@ from app.core.storage import (
     chunk_file_path,
     create_direct_upload_target,
     create_signed_upload_params,
+    delete_stored_media,
     finalize_resumable_file,
     is_cloudinary_configured,
     is_s3_configured,
@@ -32,7 +33,12 @@ from app.core.storage import (
 )
 from app.database import get_db
 from app.models import UploadSession, User, utcnow
-from app.schema import MediaConfirmRequest, MediaSignRequest, ResumableUploadInit
+from app.schema import (
+    MediaConfirmRequest,
+    MediaDeleteRequest,
+    MediaSignRequest,
+    ResumableUploadInit,
+)
 from app.services.serializers import build_user_profile_dict
 
 router = APIRouter(tags=["Media"])
@@ -188,6 +194,44 @@ async def confirm_direct_upload(
             "size": payload.size,
         },
     }
+
+
+@router.post("/media/delete", status_code=status.HTTP_200_OK)
+async def delete_uploaded_media(
+    payload: MediaDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete an uploaded attachment owned by the current user from DB audit + storage."""
+    clean_url = validate_confirmed_media_url(payload.url)
+
+    owned_or_other = None
+    if payload.session_id:
+        owned_or_other = (
+            await db.execute(
+                select(UploadSession).where(UploadSession.id == payload.session_id)
+            )
+        ).scalar_one_or_none()
+    if owned_or_other is None:
+        owned_or_other = (
+            await db.execute(
+                select(UploadSession).where(UploadSession.final_url == clean_url)
+            )
+        ).scalar_one_or_none()
+
+    if owned_or_other is not None and owned_or_other.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to delete another user's uploaded media.",
+        )
+
+    deleted = await delete_stored_media(clean_url)
+    if owned_or_other is not None:
+        owned_or_other.status = "deleted"
+        owned_or_other.updated_at = utcnow()
+        await db.commit()
+
+    return {"message": "Media deleted", "deleted": deleted, "url": clean_url}
 
 
 @router.post("/media/cloudinary-signature", status_code=status.HTTP_200_OK)

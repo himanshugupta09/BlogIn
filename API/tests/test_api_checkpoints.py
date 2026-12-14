@@ -616,3 +616,131 @@ async def test_shareable_post_link_og_page_and_server_admin_flag(client):
     priv_html = await client.get(f"/p/{priv_id}")
     assert priv_html.status_code == 403
     assert "Secret Draft" not in priv_html.text
+
+
+@pytest.mark.asyncio
+async def test_dm_attachment_delete_media_destroy_and_reactions(client, monkeypatch):
+    from app.routers import firebase_events
+
+    alice = (await signup_user(client, "dm_alice", "dmalice@example.com")).json()
+    bob = (await signup_user(client, "dm_bob", "dmbob@example.com")).json()
+    h_alice = auth_headers(alice["access_token"])
+    h_bob = auth_headers(bob["access_token"])
+
+    # Local upload -> confirm -> test ownership & POST /media/delete + POST /chat/attachment-deleted
+    up = await client.post(
+        "/media/upload?folder=chat",
+        headers=h_alice,
+        files={"file": ("voice.m4a", b"M4ADATA123", "audio/mp4")},
+    )
+    assert up.status_code == 201
+    up_url = up.json()["url"]
+
+    conf = await client.post(
+        "/media/confirm",
+        headers=h_alice,
+        json={
+            "url": up_url,
+            "filename": "voice.m4a",
+            "mime_type": "audio/mp4",
+            "folder": "chat",
+            "size": 10,
+        },
+    )
+    assert conf.status_code == 201
+    sid = conf.json()["session_id"]
+    saved_path = resolve_upload_dir() / Path(up_url).name
+    assert saved_path.exists()
+
+    # Bob cannot delete Alice's attachment
+    forb = await client.post(
+        "/chat/attachment-deleted",
+        headers=h_bob,
+        json={
+            "recipient_id": alice["user"]["id"],
+            "conversation_id": "1_2",
+            "message_id": "m1",
+            "attachment_url": up_url,
+            "remaining_count": 0,
+        },
+    )
+    assert forb.status_code == 403
+    assert (await client.post("/media/delete", headers=h_bob, json={"url": up_url})).status_code == 403
+
+    events: list[dict] = []
+
+    async def fake_dispatch(recipient_id, tokens, title, body, event_type, data=None):
+        events.append({"recipient_id": recipient_id, "body": body, "event_type": event_type, "data": data})
+
+    monkeypatch.setattr(firebase_events, "dispatch_push_and_firestore_event", fake_dispatch)
+
+    # Alice removes the DM attachment -> deletes local file, marks session deleted, queues sync
+    del_att = await client.post(
+        "/chat/attachment-deleted",
+        headers=h_alice,
+        json={
+            "recipient_id": bob["user"]["id"],
+            "conversation_id": "1_2",
+            "message_id": "m1",
+            "attachment_url": up_url,
+            "remaining_count": 1,
+        },
+    )
+    assert del_att.status_code == 200
+    assert del_att.json()["deleted"] is True
+    assert not saved_path.exists()
+    assert (await client.get(f"/media/uploads/{sid}", headers=h_alice)).json()["status"] == "deleted"
+    assert events[-1]["event_type"] == "chat_attachment_deleted"
+    assert events[-1]["data"]["remaining_count"] == "1"
+
+    # Android-style `text` payload on /chat/notify also works
+    notify_res = await client.post(
+        "/chat/notify",
+        headers=h_alice,
+        json={
+            "recipient_id": bob["user"]["id"],
+            "conversation_id": "1_2",
+            "text": "Check this photo!",
+            "sender_name": "Alice",
+        },
+    )
+    assert notify_res.status_code == 200
+    assert events[-1]["event_type"] == "chat_message"
+
+    # WhatsApp-style DM reactions
+    await client.post(
+        "/users/me/devices",
+        headers=h_bob,
+        json={"token": "bob_device_token_123456", "platform": "android"},
+    )
+    react_res = await client.post(
+        "/chat/react",
+        headers=h_alice,
+        json={
+            "recipient_id": bob["user"]["id"],
+            "conversation_id": "1_2",
+            "message_id": "m2",
+            "emoji": "❤️",
+            "message_preview": "Shipped the build!",
+        },
+    )
+    assert react_res.status_code == 200
+    assert react_res.json()["tokens_targeted"] == 1
+    assert events[-1]["event_type"] == "chat_reaction"
+    assert events[-1]["data"]["emoji"] == "❤️"
+    assert "Reacted ❤️" in events[-1]["body"]
+
+    # Clearing a reaction succeeds silently without pushing
+    prev_len = len(events)
+    clear_res = await client.post(
+        "/chat/react",
+        headers=h_alice,
+        json={
+            "recipient_id": bob["user"]["id"],
+            "conversation_id": "1_2",
+            "message_id": "m2",
+            "emoji": None,
+        },
+    )
+    assert clear_res.status_code == 200
+    assert len(events) == prev_len

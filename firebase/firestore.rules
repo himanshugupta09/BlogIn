@@ -15,6 +15,26 @@ service cloud.firestore {
         && request.auth.uid in request.resource.data.deletedFor;
     }
 
+    function isValidReactionValue(val) {
+      return val is string && val.size() > 0 && val.size() <= 16;
+    }
+
+    function isReactionUpdate() {
+      let changedMsgKeys = request.resource.data.diff(resource.data).affectedKeys();
+      let prevReactions = ('reactions' in resource.data && resource.data.reactions is map)
+        ? resource.data.reactions
+        : {};
+      let nextReactions = request.resource.data.reactions;
+      let changedUids = nextReactions.diff(prevReactions).affectedKeys();
+      return changedMsgKeys.hasOnly(['reactions'])
+        && nextReactions is map
+        && changedUids.hasOnly([request.auth.uid])
+        && (
+          !(request.auth.uid in nextReactions)
+          || isValidReactionValue(nextReactions[request.auth.uid])
+        );
+    }
+
     // 1-to-1 DM Conversations
     match /conversations/{convId} {
       allow read: if isSignedIn() && request.auth.uid in resource.data.participants;
@@ -35,12 +55,14 @@ service cloud.firestore {
             || (request.resource.data.attachments is list && request.resource.data.attachments.size() > 0 && request.resource.data.attachments.size() <= 10)
             || request.resource.data.sharedPostId != null
           );
-        // Sender can edit or soft-delete for everyone; any participant can hide via deletedFor ("Delete for me")
+        // Sender can edit, remove attachments, or soft-delete for everyone;
+        // any participant can hide via deletedFor or toggle their own WhatsApp-style reaction
         allow update: if isSignedIn()
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants
           && (
             resource.data.senderId == request.auth.uid
             || isDeleteForMeUpdate()
+            || isReactionUpdate()
           );
         // Sender can permanently delete their own message
         allow delete: if isSignedIn()
@@ -57,9 +79,14 @@ service cloud.firestore {
         && (
           (request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000)
           || (request.resource.data.attachments is list && request.resource.data.attachments.size() > 0 && request.resource.data.attachments.size() <= 10)
+          || request.resource.data.sharedPostId != null
         );
       allow update: if isSignedIn()
-        && (resource.data.senderId == request.auth.uid || isDeleteForMeUpdate());
+        && (
+          resource.data.senderId == request.auth.uid
+          || isDeleteForMeUpdate()
+          || isReactionUpdate()
+        );
       allow delete: if isSignedIn()
         && resource.data.senderId == request.auth.uid;
     }

@@ -378,6 +378,73 @@ def validate_confirmed_media_url(url: str) -> str:
     )
 
 
+def _extract_cloudinary_destroy_target(url: str) -> tuple[str, str] | None:
+    """Parse `(resource_type, public_id)` from a Cloudinary delivery URL."""
+    parsed = urlparse(url.strip())
+    if not parsed.netloc.lower().endswith("cloudinary.com"):
+        return None
+    cloud = (settings.CLOUDINARY_CLOUD_NAME or "").strip()
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    # Expected: <cloud>/<resource_type>/upload/[v12345/]<folder/.../name.ext>
+    if len(segments) < 4:
+        return None
+    if cloud and segments[0] != cloud:
+        return None
+    resource_type = segments[1]
+    if resource_type not in {"image", "video", "raw"} or segments[2] != "upload":
+        return None
+    rest = segments[3:]
+    if rest and rest[0].startswith("v") and rest[0][1:].isdigit():
+        rest = rest[1:]
+    if not rest:
+        return None
+    joined = "/".join(rest)
+    if resource_type in {"image", "video"} and "." in joined.rsplit("/", 1)[-1]:
+        joined = joined.rsplit(".", 1)[0]
+    return resource_type, joined
+
+
+async def delete_stored_media(url: str) -> bool:
+    """Best-effort delete of an uploaded local or Cloudinary asset."""
+    clean = url.strip()
+    if clean.startswith("/uploads/") and ".." not in clean:
+        target = resolve_upload_dir() / Path(clean).name
+        if target.is_file():
+            target.unlink(missing_ok=True)
+            return True
+        return False
+
+    if is_cloudinary_configured():
+        parsed = _extract_cloudinary_destroy_target(clean)
+        if parsed is None:
+            return False
+        resource_type, public_id = parsed
+        timestamp = str(int(time.time()))
+        params = {"public_id": public_id, "timestamp": timestamp}
+        signature = build_cloudinary_signature(params)
+        destroy_url = (
+            f"https://api.cloudinary.com/v1_1/"
+            f"{settings.CLOUDINARY_CLOUD_NAME}/{resource_type}/destroy"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as client:
+                resp = await client.post(
+                    destroy_url,
+                    data={
+                        "public_id": public_id,
+                        "api_key": settings.CLOUDINARY_API_KEY,
+                        "timestamp": timestamp,
+                        "signature": signature,
+                    },
+                )
+            return resp.status_code < 400
+        except httpx.HTTPError as exc:
+            logger.warning("Cloudinary destroy failed for %s: %s", public_id, exc)
+            return False
+
+    return False
+
+
 def _extract_cloudinary_error(response: httpx.Response) -> str:
     """Extract a concise, secret-redacted error message from a failed Cloudinary response."""
     msg = ""

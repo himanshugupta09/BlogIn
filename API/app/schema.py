@@ -256,6 +256,11 @@ class MediaConfirmRequest(BaseModel):
     storage: Optional[str] = Field(default=None, max_length=40)
 
 
+class MediaDeleteRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=500)
+    session_id: Optional[str] = Field(default=None, max_length=64)
+
+
 class CommentResponse(BaseModel):
     id: int
     post_id: int
