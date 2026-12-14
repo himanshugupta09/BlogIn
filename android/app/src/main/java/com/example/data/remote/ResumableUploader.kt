@@ -3,7 +3,6 @@ package com.example.data.remote
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.webkit.MimeTypeMap
 import com.example.data.model.AttachmentItemDto
 import com.example.data.model.MediaConfirmRequestDto
 import com.example.data.model.MediaSignRequestDto
@@ -12,6 +11,7 @@ import com.example.data.model.UploadInitRequestDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -46,26 +46,26 @@ class ResumableUploader(
     private val api: BlogInApiService
 ) {
     companion object {
-        private const val CHUNKED_THRESHOLD_BYTES = 2L * 1024L * 1024L
-        private const val DEFAULT_BACKEND_CHUNK_SIZE = 512 * 1024
-        private const val DEFAULT_CLOUD_CHUNK_SIZE = 5 * 1024 * 1024
+        private const val CLOUDINARY_CHUNK_BYTES = 5L * 1024L * 1024L // 5 MB chunks for Cloudinary
+        private const val LEGACY_CHUNKED_THRESHOLD_BYTES = 2L * 1024L * 1024L // 2 MB -> resumable fallback
+        private const val DEFAULT_LEGACY_CHUNK_SIZE = 512 * 1024
         private const val MAX_CHUNK_RETRIES = 3
+        private const val STREAM_BUFFER_SIZE = 64 * 1024
     }
 
-    // Dedicated OkHttpClient without FastAPI DynamicBlogInInterceptor or JWT headers
-    // so direct uploads go straight to Cloudinary / Cloudflare R2 / Backblaze B2.
-    private val directHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
-            .build()
-    }
+    /**
+     * Separate clean OkHttpClient for direct-to-storage uploads (Cloudinary / R2 / B2 / S3).
+     * Intentionally has NO DynamicBlogInInterceptor and NO Authorization JWT header.
+     */
+    private val directUploadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .build()
 
     fun inspectUri(uri: Uri): LocalMediaSelection {
         val resolver = context.contentResolver
-        val detectedMime = resolver.getType(uri)?.trim()?.takeIf { it.isNotBlank() }
-        val mimeType = detectedMime ?: "application/octet-stream"
+        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
         var name = "attachment_${System.currentTimeMillis()}"
         var size = 0L
 
@@ -83,15 +83,6 @@ class ResumableUploader(
                 }
             }
 
-        if (!name.contains('.')) {
-            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-            if (!ext.isNullOrBlank()) {
-                name = "$name.$ext"
-            } else if (mimeType.startsWith("image/")) {
-                name = "$name.jpg"
-            }
-        }
-
         if (size <= 0L) {
             size = runCatching {
                 resolver.openAssetFileDescriptor(uri, "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
@@ -107,13 +98,9 @@ class ResumableUploader(
     }
 
     /**
-     * Primary flow: Direct-to-Storage Signed Uploads (zero media bytes proxied through Render):
-     * 1) POST /media/sign on FastAPI (~1 KB JSON)
-     * 2) Upload directly to Cloudinary (single or 5MB chunked) or S3/R2/B2 presigned PUT URL
-     * 3) POST /media/confirm on FastAPI to record the URL in Neon PostgreSQL.
-     *
-     * Only falls back to backend multipart/chunked upload when POST /media/sign returns HTTP 503
-     * (meaning direct cloud storage is unconfigured on a local dev server).
+     * Primary upload pipeline:
+     * 1. Attempts Direct-to-Storage Signed Upload (`POST /media/sign` -> direct Cloudinary POST / R2 PUT -> `POST /media/confirm`).
+     * 2. Falls back to legacy `/media/upload-batch` & `/media/uploads/{id}` ONLY when `POST /media/sign` returns HTTP 503.
      */
     suspend fun uploadAttachments(
         selections: List<LocalMediaSelection>,
@@ -125,293 +112,328 @@ class ResumableUploader(
         runCatching {
             val uploaded = mutableListOf<AttachmentItemDto>()
             val total = selections.size
-            for ((index, item) in selections.withIndex()) {
+            for ((index, selection) in selections.withIndex()) {
                 val base = index.toFloat() / total.toFloat()
                 val span = 1f / total.toFloat()
-                val attachment = try {
-                    uploadSingleDirect(item, folder) { frac ->
-                        onProgress(
-                            (base + frac * span).coerceIn(0f, 0.99f),
-                            "Uploading ${item.fileName} (${(frac * 100).toInt()}%) · ${index + 1}/$total"
+                val item = try {
+                    uploadSingleDirectSigned(
+                        selection = selection,
+                        folder = folder,
+                        onFileProgress = { frac, label ->
+                            onProgress(
+                                (base + frac * span).coerceIn(0f, 1f),
+                                "$label (${index + 1}/$total)"
+                            )
+                        }
+                    )
+                } catch (httpErr: HttpException) {
+                    if (httpErr.code() == 503) {
+                        // Direct-to-storage signing disabled on server -> fall back to legacy pipeline
+                        uploadSingleLegacyFallback(
+                            selection = selection,
+                            folder = folder,
+                            onFileProgress = { frac ->
+                                onProgress(
+                                    (base + frac * span).coerceIn(0f, 1f),
+                                    "Uploading ${selection.fileName} (${(frac * 100).toInt()}%) · ${index + 1}/$total"
+                                )
+                            }
                         )
+                    } else {
+                        throw httpErr
                     }
-                } catch (he: HttpException) {
-                    if (he.code() == 503 && uploaded.isEmpty()) {
-                        return@runCatching uploadViaBackendFallback(selections, folder, onProgress)
-                    }
-                    throw he
                 }
-                uploaded += attachment
+                uploaded += item
             }
             onProgress(1f, "Uploads complete")
             uploaded
         }
     }
 
-    suspend fun uploadSingleDirectOrNullOnUnconfigured(
-        selection: LocalMediaSelection,
-        folder: String = "avatars",
-        onFileProgress: (Float) -> Unit = {}
-    ): AttachmentItemDto? = try {
-        uploadSingleDirect(selection, folder, onFileProgress)
-    } catch (he: HttpException) {
-        if (he.code() == 503) null else throw he
-    }
-
-    suspend fun uploadSingleDirect(
+    /**
+     * Uploads a single file using `POST /media/sign` -> direct storage -> `POST /media/confirm`.
+     * Throws `HttpException(503)` when signed direct uploads are disabled on the server.
+     */
+    suspend fun uploadSingleDirectSigned(
         selection: LocalMediaSelection,
         folder: String = "posts",
-        onFileProgress: (Float) -> Unit = {}
+        onFileProgress: (Float, String) -> Unit = { _, _ -> }
     ): AttachmentItemDto = withContext(Dispatchers.IO) {
-        val knownSize = if (selection.sizeBytes > 0L) selection.sizeBytes else {
-            val measured = readAllBytes(selection.uri)?.size?.toLong()
-                ?: throw IOException("Could not read selected file: ${selection.fileName}")
-            if (measured <= 0L) throw IOException("Selected file is empty: ${selection.fileName}")
-            measured
+        val totalSize = resolveExactSize(selection)
+        if (totalSize <= 0L) {
+            throw IOException("Selected file is empty or unreadable: ${selection.fileName}")
         }
 
-        onFileProgress(0.05f)
-        val sign = api.signDirectUpload(
+        onFileProgress(0.05f, "Signing ${selection.fileName}…")
+        val signRes = api.signMediaUpload(
             MediaSignRequestDto(
                 filename = selection.fileName,
                 mimeType = selection.mimeType,
-                folder = folder,
-                totalSize = knownSize
+                totalSize = totalSize,
+                folder = folder
             )
         )
 
-        val uploadedUrl = if (sign.method.equals("PUT", ignoreCase = true) || sign.provider == "s3_presigned") {
-            uploadPresignedPutDirect(selection, sign, knownSize, onFileProgress)
+        val isPutPresigned = signRes.method.equals("PUT", ignoreCase = true) ||
+            signRes.provider.equals("r2", ignoreCase = true) ||
+            signRes.provider.equals("b2", ignoreCase = true) ||
+            signRes.provider.equals("s3", ignoreCase = true)
+
+        val uploadedMeta = if (isPutPresigned) {
+            uploadDirectPutStreaming(
+                selection = selection,
+                totalSize = totalSize,
+                signRes = signRes,
+                onProgress = { frac ->
+                    onFileProgress(0.1f + frac * 0.8f, "Uploading ${selection.fileName} (${(frac * 100).toInt()}%)")
+                }
+            )
         } else {
-            uploadCloudinaryDirect(selection, sign, knownSize, onFileProgress)
+            uploadDirectCloudinary(
+                selection = selection,
+                totalSize = totalSize,
+                signRes = signRes,
+                onProgress = { frac ->
+                    onFileProgress(0.1f + frac * 0.8f, "Uploading ${selection.fileName} (${(frac * 100).toInt()}%)")
+                }
+            )
         }
 
-        onFileProgress(0.95f)
-        val confirmed = api.confirmDirectUpload(
+        onFileProgress(0.94f, "Confirming ${selection.fileName}…")
+        val confirmed = api.confirmMediaUpload(
             MediaConfirmRequestDto(
-                url = uploadedUrl,
-                filename = selection.fileName,
+                url = uploadedMeta.url,
+                type = selection.attachmentType,
+                name = selection.fileName,
                 mimeType = selection.mimeType,
+                size = uploadedMeta.sizeBytes.toInt(),
                 folder = folder,
-                size = knownSize.toInt(),
-                sessionId = sign.sessionId,
-                storage = sign.provider
+                provider = signRes.provider,
+                publicId = uploadedMeta.publicId ?: signRes.publicId,
+                storageKey = signRes.storageKey ?: signRes.objectKey ?: signRes.key
             )
         )
-        onFileProgress(1f)
+
         confirmed.attachment ?: AttachmentItemDto(
-            url = confirmed.url ?: uploadedUrl,
-            type = sign.attachmentType ?: selection.attachmentType,
-            name = selection.fileName,
-            mimeType = selection.mimeType,
-            size = knownSize.toInt()
+            url = confirmed.url ?: uploadedMeta.url,
+            type = confirmed.type ?: selection.attachmentType,
+            name = confirmed.name ?: selection.fileName,
+            mimeType = confirmed.mimeType ?: selection.mimeType,
+            size = confirmed.size ?: uploadedMeta.sizeBytes.toInt()
         )
     }
 
-    private fun uploadPresignedPutDirect(
+    private data class DirectUploadOutcome(
+        val url: String,
+        val publicId: String?,
+        val sizeBytes: Long
+    )
+
+    private fun uploadDirectPutStreaming(
         selection: LocalMediaSelection,
-        sign: MediaSignResponseDto,
         totalSize: Long,
-        onFileProgress: (Float) -> Unit
-    ): String {
-        val body = object : RequestBody() {
-            override fun contentType() = selection.mimeType.toMediaTypeOrNull()
-            override fun contentLength(): Long = if (totalSize > 0L) totalSize else -1L
+        signRes: MediaSignResponseDto,
+        onProgress: (Float) -> Unit
+    ): DirectUploadOutcome {
+        val contentType = (signRes.headers?.entries?.firstOrNull {
+            it.key.equals("Content-Type", ignoreCase = true)
+        }?.value ?: selection.mimeType).toMediaTypeOrNull()
+
+        val streamingBody = object : RequestBody() {
+            override fun contentType(): MediaType? = contentType
+            override fun contentLength(): Long = totalSize
             override fun writeTo(sink: BufferedSink) {
-                context.contentResolver.openInputStream(selection.uri)?.use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    var written = 0L
+                val input = context.contentResolver.openInputStream(selection.uri)
+                    ?: throw IOException("Unable to open file stream: ${selection.fileName}")
+                input.use { stream ->
+                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                    var uploaded = 0L
                     while (true) {
-                        val n = input.read(buffer)
-                        if (n <= 0) break
-                        sink.write(buffer, 0, n)
-                        written += n
-                        if (totalSize > 0L) {
-                            onFileProgress((0.1f + 0.8f * (written.toFloat() / totalSize.toFloat())).coerceIn(0.1f, 0.9f))
-                        }
+                        val read = stream.read(buffer)
+                        if (read == -1) break
+                        sink.write(buffer, 0, read)
+                        uploaded += read
+                        onProgress((uploaded.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
                     }
-                } ?: throw IOException("Could not open file stream: ${selection.fileName}")
+                    sink.flush()
+                }
             }
         }
 
-        val reqBuilder = Request.Builder().url(sign.uploadUrl).put(body)
-        for ((k, v) in sign.headers) {
-            reqBuilder.header(k, v)
-        }
-        directHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val respBody = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IOException("Direct R2/S3 upload failed (HTTP ${resp.code}): ${respBody.take(180)}")
+        val reqBuilder = Request.Builder()
+            .url(signRes.uploadUrl)
+            .put(streamingBody)
+
+        signRes.headers.orEmpty().forEach { (k, v) ->
+            if (!k.equals("Authorization", ignoreCase = true) && !k.equals("Content-Length", ignoreCase = true)) {
+                reqBuilder.header(k, v)
             }
         }
-        return sign.publicUrl?.takeIf { it.isNotBlank() } ?: sign.uploadUrl.substringBefore("?")
+
+        directUploadClient.newCall(reqBuilder.build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                val errBody = runCatching { response.body?.string() }.getOrNull().orEmpty()
+                throw IOException("Direct storage PUT failed (HTTP ${response.code}): ${errBody.take(180)}")
+            }
+        }
+
+        val finalUrl = signRes.publicUrl
+            ?: signRes.assetUrl
+            ?: signRes.fileUrl
+            ?: signRes.uploadUrl.substringBefore("?")
+
+        return DirectUploadOutcome(
+            url = finalUrl,
+            publicId = signRes.publicId,
+            sizeBytes = totalSize
+        )
     }
 
-    private fun uploadCloudinaryDirect(
+    private fun uploadDirectCloudinary(
         selection: LocalMediaSelection,
-        sign: MediaSignResponseDto,
         totalSize: Long,
-        onFileProgress: (Float) -> Unit
-    ): String {
-        val chunkLimit = (sign.recommendedChunkBytes ?: DEFAULT_CLOUD_CHUNK_SIZE)
-            .coerceIn(1024 * 1024, 20 * 1024 * 1024)
+        signRes: MediaSignResponseDto,
+        onProgress: (Float) -> Unit
+    ): DirectUploadOutcome {
+        val chunkLimit = (signRes.chunkSize?.toLong() ?: CLOUDINARY_CHUNK_BYTES)
+            .coerceAtLeast(1024L * 1024L)
 
+        // Single POST for files <= 5MB
         if (totalSize <= chunkLimit) {
             val bytes = readAllBytes(selection.uri)
-                ?: throw IOException("Could not read selected file: ${selection.fileName}")
-            val form = MultipartBody.Builder().setType(MultipartBody.FORM)
-            for ((k, v) in sign.fields) {
-                form.addFormDataPart(k, v)
-            }
-            val fileBody = bytes.toRequestBody(selection.mimeType.toMediaTypeOrNull())
-            form.addFormDataPart("file", selection.fileName, fileBody)
-            onFileProgress(0.4f)
-            val req = Request.Builder().url(sign.uploadUrl).post(form.build()).build()
-            directHttpClient.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IOException(extractCloudinaryError(resp.code, raw))
+                ?: throw IOException("Unable to read selected file: ${selection.fileName}")
+            val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+            signRes.fields.orEmpty().forEach { (k, v) -> multipart.addFormDataPart(k, v) }
+            multipart.addFormDataPart(
+                "file",
+                selection.fileName,
+                bytes.toRequestBody(selection.mimeType.toMediaTypeOrNull())
+            )
+
+            val reqBuilder = Request.Builder()
+                .url(signRes.uploadUrl)
+                .post(multipart.build())
+            signRes.headers.orEmpty().forEach { (k, v) -> reqBuilder.header(k, v) }
+
+            onProgress(0.35f)
+            directUploadClient.newCall(reqBuilder.build()).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("Cloudinary upload failed (HTTP ${response.code}): ${raw.take(180)}")
                 }
-                return parseCloudinarySecureUrl(raw)
+                onProgress(1f)
+                return parseCloudinaryOutcome(raw, signRes, bytes.size.toLong())
             }
         }
 
-        // Chunked resumable direct upload to Cloudinary (5MB slices streamed from Uri)
-        val uploadId = UUID.randomUUID().toString().replace("-", "")
-        var finalSecureUrl = ""
-        context.contentResolver.openInputStream(selection.uri)?.use { input ->
-            val buffer = ByteArray(chunkLimit)
+        // Chunked 5MB Cloudinary upload using X-Unique-Upload-Id + Content-Range
+        val uniqueUploadId = signRes.uploadId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val input = context.contentResolver.openInputStream(selection.uri)
+            ?: throw IOException("Unable to open file stream: ${selection.fileName}")
+
+        var lastOutcome: DirectUploadOutcome? = null
+        input.use { stream ->
             var offset = 0L
             while (offset < totalSize) {
-                var readTotal = 0
-                while (readTotal < chunkLimit && offset + readTotal < totalSize) {
-                    val remaining = (totalSize - offset - readTotal).toInt()
-                    val n = input.read(buffer, readTotal, min(chunkLimit - readTotal, remaining))
-                    if (n <= 0) break
-                    readTotal += n
-                }
-                if (readTotal <= 0) break
+                val expectedLen = min(chunkLimit, totalSize - offset).toInt()
+                val chunkBytes = readExactChunk(stream, expectedLen)
+                if (chunkBytes.isEmpty()) break
+                val startByte = offset
+                val endByte = offset + chunkBytes.size - 1
 
-                val slice = if (readTotal == buffer.size) buffer else buffer.copyOf(readTotal)
-                val endByte = offset + readTotal - 1
+                val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+                signRes.fields.orEmpty().forEach { (k, v) -> multipart.addFormDataPart(k, v) }
+                multipart.addFormDataPart(
+                    "file",
+                    selection.fileName,
+                    chunkBytes.toRequestBody(selection.mimeType.toMediaTypeOrNull())
+                )
 
-                var attempt = 0
-                var chunkDone = false
-                while (!chunkDone && attempt < MAX_CHUNK_RETRIES) {
-                    attempt++
-                    val form = MultipartBody.Builder().setType(MultipartBody.FORM)
-                    for ((k, v) in sign.fields) {
-                        form.addFormDataPart(k, v)
+                val reqBuilder = Request.Builder()
+                    .url(signRes.uploadUrl)
+                    .header("X-Unique-Upload-Id", uniqueUploadId)
+                    .header("Content-Range", "bytes $startByte-$endByte/$totalSize")
+                    .post(multipart.build())
+                signRes.headers.orEmpty().forEach { (k, v) -> reqBuilder.header(k, v) }
+
+                directUploadClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IOException("Cloudinary chunk failed (HTTP ${response.code}): ${raw.take(180)}")
                     }
-                    form.addFormDataPart(
-                        "file",
-                        selection.fileName,
-                        slice.toRequestBody(selection.mimeType.toMediaTypeOrNull())
-                    )
-                    val req = Request.Builder()
-                        .url(sign.uploadUrl)
-                        .header("X-Unique-Upload-Id", uploadId)
-                        .header("Content-Range", "bytes $offset-$endByte/$totalSize")
-                        .post(form.build())
-                        .build()
-
-                    try {
-                        directHttpClient.newCall(req).execute().use { resp ->
-                            val raw = resp.body?.string().orEmpty()
-                            if (resp.isSuccessful) {
-                                finalSecureUrl = runCatching { parseCloudinarySecureUrl(raw) }
-                                    .getOrDefault(finalSecureUrl)
-                                chunkDone = true
-                            } else if (resp.code >= 500 && attempt < MAX_CHUNK_RETRIES) {
-                                // Retry transient 5xx from CDN
-                            } else {
-                                throw IOException(extractCloudinaryError(resp.code, raw))
-                            }
-                        }
-                    } catch (ioe: IOException) {
-                        if (attempt >= MAX_CHUNK_RETRIES) throw ioe
+                    offset += chunkBytes.size
+                    onProgress((offset.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
+                    if (offset >= totalSize || raw.contains("secure_url") || raw.contains("\"url\"")) {
+                        lastOutcome = runCatching { parseCloudinaryOutcome(raw, signRes, totalSize) }.getOrNull()
                     }
                 }
-                offset += readTotal
-                onFileProgress((0.1f + 0.8f * (offset.toFloat() / totalSize.toFloat())).coerceIn(0.1f, 0.9f))
             }
-        } ?: throw IOException("Could not open file stream: ${selection.fileName}")
-
-        if (finalSecureUrl.isBlank()) {
-            throw IOException("Cloudinary chunked upload finished without returning a file URL")
         }
-        return finalSecureUrl
+
+        return lastOutcome ?: DirectUploadOutcome(
+            url = signRes.publicUrl ?: signRes.assetUrl ?: signRes.fileUrl
+                ?: throw IOException("Cloudinary upload completed without returning a media URL"),
+            publicId = signRes.publicId,
+            sizeBytes = totalSize
+        )
     }
 
-    private fun parseCloudinarySecureUrl(rawBody: String): String {
-        val json = JSONObject(rawBody)
-        val url = json.optString("secure_url").ifBlank { json.optString("url") }
-        if (url.isBlank()) {
-            throw IOException("Cloudinary response missing secure_url")
-        }
-        return url
+    private fun parseCloudinaryOutcome(
+        rawJson: String,
+        signRes: MediaSignResponseDto,
+        fallbackSize: Long
+    ): DirectUploadOutcome {
+        val json = runCatching { JSONObject(rawJson) }.getOrNull()
+        val url = json?.optString("secure_url")?.takeIf { it.isNotBlank() }
+            ?: json?.optString("url")?.takeIf { it.isNotBlank() }
+            ?: signRes.publicUrl
+            ?: signRes.assetUrl
+            ?: signRes.fileUrl
+            ?: throw IOException("Direct upload response missing media URL")
+        val publicId = json?.optString("public_id")?.takeIf { it.isNotBlank() } ?: signRes.publicId
+        val bytes = json?.optLong("bytes", fallbackSize)?.takeIf { it > 0L } ?: fallbackSize
+        return DirectUploadOutcome(url = url, publicId = publicId, sizeBytes = bytes)
     }
 
-    private fun extractCloudinaryError(code: Int, rawBody: String): String {
-        val msg = runCatching {
-            JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
-        }.getOrDefault("")
-        return if (msg.isNotBlank()) {
-            "Direct cloud upload failed (HTTP $code): $msg"
-        } else {
-            "Direct cloud upload failed (HTTP $code)"
+    private fun readExactChunk(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream(min(maxBytes, 256 * 1024))
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val read = stream.read(buffer, 0, min(buffer.size, remaining))
+            if (read == -1) break
+            out.write(buffer, 0, read)
+            remaining -= read
         }
+        return out.toByteArray()
     }
 
-    private suspend fun uploadViaBackendFallback(
-        selections: List<LocalMediaSelection>,
+    // ==================== Legacy Fallback Pipeline (HTTP 503 only) ====================
+
+    private suspend fun uploadSingleLegacyFallback(
+        selection: LocalMediaSelection,
         folder: String,
-        onProgress: (Float, String) -> Unit
-    ): List<AttachmentItemDto> {
-        val uploaded = mutableListOf<AttachmentItemDto>()
-        val smallFiles = selections.filter { it.sizeBytes in 1 until CHUNKED_THRESHOLD_BYTES }
-        val largeFiles = selections.filter { it.sizeBytes >= CHUNKED_THRESHOLD_BYTES || it.sizeBytes <= 0L }
-
-        val totalUnits = (if (smallFiles.isNotEmpty()) 1 else 0) + largeFiles.size
-        var completedUnits = 0
-
-        if (smallFiles.isNotEmpty()) {
-            onProgress(0.1f, "Uploading ${smallFiles.size} file(s)…")
-            val parts = smallFiles.mapNotNull { item ->
-                val bytes = readAllBytes(item.uri) ?: return@mapNotNull null
-                val body = bytes.toRequestBody(item.mimeType.toMediaTypeOrNull())
-                MultipartBody.Part.createFormData("files", item.fileName, body)
-            }
-            if (parts.isNotEmpty()) {
-                val batchRes = api.uploadBatch(folder = folder, files = parts)
-                uploaded += batchRes.attachments
-            }
-            completedUnits++
-            onProgress(completedUnits.toFloat() / totalUnits.coerceAtLeast(1), "Uploaded batch")
-        }
-
-        for ((index, large) in largeFiles.withIndex()) {
-            val baseProgress = completedUnits.toFloat() / totalUnits.coerceAtLeast(1)
-            val unitSpan = 1f / totalUnits.coerceAtLeast(1)
-            val item = uploadSingleResumable(
-                selection = large,
-                folder = folder,
-                onFileProgress = { frac ->
-                    onProgress(
-                        (baseProgress + frac * unitSpan).coerceIn(0f, 1f),
-                        "Uploading ${large.fileName} (${(frac * 100).toInt()}%) · ${index + 1}/${largeFiles.size}"
-                    )
-                }
+        onFileProgress: (Float) -> Unit
+    ): AttachmentItemDto {
+        val size = resolveExactSize(selection)
+        if (size in 1 until LEGACY_CHUNKED_THRESHOLD_BYTES) {
+            onFileProgress(0.25f)
+            val bytes = readAllBytes(selection.uri)
+                ?: throw IOException("Could not read selected file: ${selection.fileName}")
+            val part = MultipartBody.Part.createFormData(
+                "files",
+                selection.fileName,
+                bytes.toRequestBody(selection.mimeType.toMediaTypeOrNull())
             )
-            uploaded += item
-            completedUnits++
+            val batch = api.uploadBatch(folder = folder, files = listOf(part))
+            onFileProgress(1f)
+            return batch.attachments.firstOrNull()
+                ?: throw IOException("Batch upload succeeded without returning attachment metadata")
         }
-
-        onProgress(1f, "Uploads complete")
-        return uploaded
+        return uploadSingleResumableLegacy(selection, folder, onFileProgress)
     }
 
-    suspend fun uploadSingleResumable(
+    private suspend fun uploadSingleResumableLegacy(
         selection: LocalMediaSelection,
         folder: String = "posts",
         onFileProgress: (Float) -> Unit = {}
@@ -432,7 +454,7 @@ class ResumableUploader(
             )
         )
         val sessionId = initRes.sessionId
-        val chunkSize = (initRes.chunkSize ?: DEFAULT_BACKEND_CHUNK_SIZE).coerceIn(64 * 1024, 2 * 1024 * 1024)
+        val chunkSize = (initRes.chunkSize ?: DEFAULT_LEGACY_CHUNK_SIZE).coerceIn(64 * 1024, 2 * 1024 * 1024)
         var offset = initRes.uploadedBytes ?: 0L
 
         try {
@@ -497,6 +519,15 @@ class ResumableUploader(
             val body = bytes.toRequestBody(item.mimeType.toMediaTypeOrNull())
             MultipartBody.Part.createFormData(fieldName, item.fileName, body)
         }
+    }
+
+    private fun resolveExactSize(selection: LocalMediaSelection): Long {
+        if (selection.sizeBytes > 0L) return selection.sizeBytes
+        val afdLen = runCatching {
+            context.contentResolver.openAssetFileDescriptor(selection.uri, "r")?.use { it.length }
+        }.getOrNull() ?: -1L
+        if (afdLen > 0L) return afdLen
+        return readAllBytes(selection.uri)?.size?.toLong() ?: 0L
     }
 
     private fun readAllBytes(uri: Uri): ByteArray? =

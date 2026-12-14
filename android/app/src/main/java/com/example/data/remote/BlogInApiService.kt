@@ -4,9 +4,11 @@ import com.example.data.model.AuthResponseDto
 import com.example.data.model.AvatarUploadResponseDto
 import com.example.data.model.AvatarUrlRequestDto
 import com.example.data.model.BookmarkResponseDto
+import com.example.data.model.ChatAttachmentDeletedRequestDto
 import com.example.data.model.ChatContactsResponseDto
 import com.example.data.model.ChatMessageDeletedRequestDto
 import com.example.data.model.ChatNotifyRequestDto
+import com.example.data.model.ChatReactionRequestDto
 import com.example.data.model.CommentCreateRequestDto
 import com.example.data.model.CommentDto
 import com.example.data.model.CommentUpdateRequestDto
@@ -24,6 +26,7 @@ import com.example.data.model.HealthResponseDto
 import com.example.data.model.LoginRequestDto
 import com.example.data.model.MediaConfirmRequestDto
 import com.example.data.model.MediaConfirmResponseDto
+import com.example.data.model.MediaDeleteRequestDto
 import com.example.data.model.MediaSignRequestDto
 import com.example.data.model.MediaSignResponseDto
 import com.example.data.model.MessageResponseDto
@@ -37,6 +40,7 @@ import com.example.data.model.RateResponseDto
 import com.example.data.model.RefreshTokenRequestDto
 import com.example.data.model.ReportRequestDto
 import com.example.data.model.SearchUsersResponseDto
+import com.example.data.model.SharePostResponseDto
 import com.example.data.model.SignupRequestDto
 import com.example.data.model.UploadBatchResponseDto
 import com.example.data.model.UploadCompleteResponseDto
@@ -110,12 +114,12 @@ interface BlogInApiService {
     @PUT("/users/me/hashtags")
     suspend fun updateMyHashtags(@Body body: HashtagsUpdateRequestDto): MessageResponseDto
 
+    @POST("/users/me/avatar")
+    suspend fun updateAvatarUrl(@Body body: AvatarUrlRequestDto): AvatarUploadResponseDto
+
     @Multipart
     @POST("/users/me/avatar")
-    suspend fun uploadAvatar(@Part file: MultipartBody.Part): AvatarUploadResponseDto
-
-    @POST("/users/me/avatar")
-    suspend fun setAvatarUrl(@Body body: AvatarUrlRequestDto): AvatarUploadResponseDto
+    suspend fun uploadAvatarMultipart(@Part file: MultipartBody.Part): AvatarUploadResponseDto
 
     @POST("/users/me/projects")
     suspend fun createProject(@Body body: UserProjectCreateDto): UserProjectDto
@@ -252,13 +256,19 @@ interface BlogInApiService {
         @Body body: ReportRequestDto
     ): MessageResponseDto
 
-    // ==================== Direct-to-Storage & Resumable Media Uploads ====================
+    @POST("/posts/{post_id}/share")
+    suspend fun generatePostShareLink(@Path("post_id") postId: Int): SharePostResponseDto
+
+    @GET("/posts/{post_id}/share")
+    suspend fun getPostShareLink(@Path("post_id") postId: Int): SharePostResponseDto
+
+    // ==================== Direct-to-Storage Signed & Legacy Resumable Uploads ====================
 
     @POST("/media/sign")
-    suspend fun signDirectUpload(@Body body: MediaSignRequestDto): MediaSignResponseDto
+    suspend fun signMediaUpload(@Body body: MediaSignRequestDto): MediaSignResponseDto
 
     @POST("/media/confirm")
-    suspend fun confirmDirectUpload(@Body body: MediaConfirmRequestDto): MediaConfirmResponseDto
+    suspend fun confirmMediaUpload(@Body body: MediaConfirmRequestDto): MediaConfirmResponseDto
 
     @Multipart
     @POST("/media/upload-batch")
@@ -285,6 +295,9 @@ interface BlogInApiService {
 
     @DELETE("/media/uploads/{session_id}")
     suspend fun cancelResumableUpload(@Path("session_id") sessionId: String): retrofit2.Response<Unit>
+
+    @POST("/media/delete")
+    suspend fun deleteMedia(@Body body: MediaDeleteRequestDto): MessageResponseDto
 
     // ==================== Explore, Notifications & Chat Helpers ====================
 
@@ -317,6 +330,12 @@ interface BlogInApiService {
 
     @POST("/chat/message-deleted")
     suspend fun notifyChatMessageDeleted(@Body body: ChatMessageDeletedRequestDto): MessageResponseDto
+
+    @POST("/chat/attachment-deleted")
+    suspend fun notifyChatAttachmentDeleted(@Body body: ChatAttachmentDeletedRequestDto): MessageResponseDto
+
+    @POST("/chat/react")
+    suspend fun notifyChatReaction(@Body body: ChatReactionRequestDto): MessageResponseDto
 }
 
 /**

@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -46,13 +49,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.model.FeedPost
 import com.example.data.model.PostComment
 import com.example.ui.components.AttachmentsGallery
+import com.example.ui.components.AvatarZoomTarget
 import com.example.ui.components.EditorialAvatar
 import com.example.ui.components.PostTypeBadge
+import com.example.ui.components.ProfileAvatarLightboxDialog
 import com.example.ui.components.RepostQuoteBox
 import com.example.ui.components.formatShortDate
 
@@ -67,6 +73,7 @@ fun PostDetailSheet(
     onDismiss: () -> Unit,
     onToggleLike: () -> Unit,
     onToggleBookmark: () -> Unit,
+    onShareClick: () -> Unit,
     onSubmitComment: (text: String, parentId: Int?) -> Unit,
     onEditComment: (commentId: Int, newContent: String) -> Unit,
     onDeleteComment: (commentId: Int) -> Unit
@@ -75,6 +82,7 @@ fun PostDetailSheet(
     var draft by remember { mutableStateOf("") }
     var replyingTo by remember { mutableStateOf<PostComment?>(null) }
     var editingComment by remember { mutableStateOf<PostComment?>(null) }
+    var showAvatarZoom by remember { mutableStateOf(false) }
 
     // Group comments into top-level threads and indented replies by parentId
     val topLevel = remember(comments) { comments.filter { it.parentId == null } }
@@ -106,7 +114,10 @@ fun PostDetailSheet(
                             EditorialAvatar(
                                 name = post.authorName,
                                 imageUrl = post.authorProfilePic,
-                                size = 40.dp
+                                size = 40.dp,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { showAvatarZoom = true }
                             )
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -143,7 +154,7 @@ fun PostDetailSheet(
                         post.repostOf?.let { RepostQuoteBox(it) }
 
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             TextButton(onClick = onToggleLike) {
@@ -153,7 +164,7 @@ fun PostDetailSheet(
                                     tint = if (post.isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(Modifier.width(6.dp))
+                                Spacer(Modifier.width(5.dp))
                                 Text("${post.likesCount} Likes")
                             }
                             TextButton(onClick = onToggleBookmark) {
@@ -163,8 +174,21 @@ fun PostDetailSheet(
                                     tint = if (post.isBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (post.isBookmarked) "Bookmarked" else "Bookmark")
+                                Spacer(Modifier.width(5.dp))
+                                Text(if (post.isBookmarked) "Saved" else "Save")
+                            }
+                            TextButton(
+                                onClick = onShareClick,
+                                modifier = Modifier.testTag("detail_share_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = "Share post",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Share")
                             }
                         }
 
@@ -282,6 +306,19 @@ fun PostDetailSheet(
                 }
             }
         }
+    }
+
+    if (showAvatarZoom) {
+        ProfileAvatarLightboxDialog(
+            avatar = AvatarZoomTarget(
+                name = post.authorName,
+                username = post.authorUsername,
+                headline = post.authorHeadline,
+                imageUrl = post.authorProfilePic,
+                isOwnAccount = post.authorId == currentUserId
+            ),
+            onDismiss = { showAvatarZoom = false }
+        )
     }
 
     editingComment?.let { target ->

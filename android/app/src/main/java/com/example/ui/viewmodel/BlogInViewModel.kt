@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.BlogInMessagingService
 import com.example.data.firebase.ChatConversation
 import com.example.data.firebase.ChatMessage
 import com.example.data.firebase.FirebaseBridgeStatus
@@ -19,7 +20,9 @@ import com.example.data.model.PostComment
 import com.example.data.model.PostType
 import com.example.data.model.ProfileUpdateRequestDto
 import com.example.data.model.SessionConfig
+import com.example.data.model.SharePostResponseDto
 import com.example.data.model.SignupRequestDto
+import com.example.data.model.ThemePreference
 import com.example.data.model.TrendingTag
 import com.example.data.model.UserProject
 import com.example.data.model.UserSummaryDto
@@ -117,7 +120,13 @@ data class MainUiState(
     val activeChatMessages: List<ChatMessage> = emptyList(),
     val isSendingChatMessage: Boolean = false,
 
-    // Health & Auth
+    // Share Link Sheet
+    val activeSharePost: FeedPost? = null,
+    val activeShareData: SharePostResponseDto? = null,
+    val isGeneratingShareLink: Boolean = false,
+
+    // Startup Splash & Health / Auth
+    val isSessionBootstrapDone: Boolean = false,
     val isPingingServer: Boolean = false,
     val lastHealthCheck: HealthCheckResult? = null,
     val isAuthenticating: Boolean = false,
@@ -161,10 +170,16 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
     private var feedSearchJob: Job? = null
     private var conversationsJob: Job? = null
     private var activeMessagesJob: Job? = null
+    private var pendingDeepLinkPostId: Int? = null
+    private var hasInitializedAlerts: Boolean = false
+    private var lastKnownAlertTotal: Int = 0
+    private var hasInitializedConversations: Boolean = false
+    private var lastKnownConversationTimestamp: Long = 0L
 
     init {
         viewModelScope.launch {
             val current = repository.syncRuntimeCredentials()
+            _uiState.update { it.copy(isSessionBootstrapDone = true) }
             if (current.isAuthenticated) {
                 bootstrapAuthenticatedSession()
             }
@@ -187,6 +202,10 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
             refreshExplore()
             refreshMyProfileCollections()
             connectFirebaseBridge()
+            pendingDeepLinkPostId?.let { deepId ->
+                pendingDeepLinkPostId = null
+                openPostById(deepId)
+            }
         }
     }
 
@@ -209,8 +228,18 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun startObservingConversations(uid: String) {
         conversationsJob?.cancel()
+        hasInitializedConversations = false
         conversationsJob = viewModelScope.launch {
             repository.observeConversations(uid).collect { list ->
+                val latestTs = list.maxOfOrNull { it.updatedAtMillis } ?: 0L
+                val newestFromPeer = list.maxByOrNull { it.updatedAtMillis }
+                if (hasInitializedConversations && latestTs > lastKnownConversationTimestamp && newestFromPeer != null) {
+                    BlogInMessagingService.playForegroundAlertSound(getApplication())
+                }
+                if (latestTs > lastKnownConversationTimestamp) {
+                    lastKnownConversationTimestamp = latestTs
+                }
+                hasInitializedConversations = true
                 _uiState.update { it.copy(conversations = list) }
             }
         }
@@ -475,6 +504,68 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun openShareSheet(post: FeedPost) {
+        _uiState.update {
+            it.copy(
+                activeSharePost = post,
+                activeShareData = null,
+                isGeneratingShareLink = true
+            )
+        }
+        viewModelScope.launch {
+            repository.generateShareLink(post).fold(
+                onSuccess = { data ->
+                    _uiState.update {
+                        it.copy(
+                            activeShareData = data,
+                            isGeneratingShareLink = false
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isGeneratingShareLink = false) }
+                    _snackbarMessages.tryEmit(BlogInRepository.formatApiError(err))
+                }
+            )
+        }
+    }
+
+    fun dismissShareSheet() {
+        _uiState.update {
+            it.copy(activeSharePost = null, activeShareData = null, isGeneratingShareLink = false)
+        }
+    }
+
+    fun handleDeepLinkPost(postId: Int) {
+        if (postId <= 0) return
+        if (!session.value.isAuthenticated) {
+            pendingDeepLinkPostId = postId
+            _snackbarMessages.tryEmit("Sign in to view shared post #$postId")
+            return
+        }
+        openPostById(postId)
+    }
+
+    fun openPostById(postId: Int) {
+        val cached = posts.value.firstOrNull { it.id == postId }
+        if (cached != null) {
+            openPostDetail(cached)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCommentsLoading = true) }
+            repository.getPostDetail(postId).fold(
+                onSuccess = { post ->
+                    openPostDetail(post)
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isCommentsLoading = false) }
+                    _snackbarMessages.tryEmit("Could not open shared post #$postId: ${BlogInRepository.formatApiError(err)}")
+                }
+            )
+        }
+    }
+
     // ==================== Post Detail & Threaded Comments ====================
 
     fun openPostDetail(post: FeedPost) {
@@ -722,11 +813,19 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
         if (!session.value.isAuthenticated) return
         viewModelScope.launch {
             _uiState.update { it.copy(isNotificationsLoading = true) }
+            var reqCount = _uiState.value.incomingRequests.size
             repository.getIncomingFollowRequests().onSuccess { reqs ->
+                reqCount = reqs.size
                 _uiState.update { it.copy(incomingRequests = reqs) }
             }
             repository.getNotifications().fold(
                 onSuccess = { payload ->
+                    val newTotal = payload.unreadCount + reqCount
+                    if (hasInitializedAlerts && newTotal > lastKnownAlertTotal) {
+                        BlogInMessagingService.playForegroundAlertSound(getApplication())
+                    }
+                    lastKnownAlertTotal = newTotal
+                    hasInitializedAlerts = true
                     _uiState.update {
                         it.copy(
                             notifications = payload.items,
@@ -1017,6 +1116,73 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun deleteChatAttachment(message: ChatMessage, attachmentUrl: String) {
+        val target = _uiState.value.activeChatTarget ?: return
+        viewModelScope.launch {
+            val res = when (target) {
+                is ActiveChatTarget.Direct -> repository.deleteChatMessageAttachment(
+                    convId = target.conversationId,
+                    roomSlug = null,
+                    message = message,
+                    attachmentUrl = attachmentUrl,
+                    recipientId = target.peerUserId
+                )
+                is ActiveChatTarget.Room -> repository.deleteChatMessageAttachment(
+                    convId = null,
+                    roomSlug = target.slug,
+                    message = message,
+                    attachmentUrl = attachmentUrl,
+                    recipientId = null
+                )
+            }
+            res.fold(
+                onSuccess = { _snackbarMessages.tryEmit("Attachment deleted") },
+                onFailure = { err -> _snackbarMessages.tryEmit(err.message ?: "Failed to delete attachment") }
+            )
+        }
+    }
+
+    fun toggleChatReaction(message: ChatMessage, emoji: String) {
+        val target = _uiState.value.activeChatTarget ?: return
+        val myUid = _uiState.value.firebaseUid.ifBlank { session.value.currentUserId.toString() }
+        viewModelScope.launch {
+            val res = when (target) {
+                is ActiveChatTarget.Direct -> repository.toggleChatMessageReaction(
+                    convId = target.conversationId,
+                    roomSlug = null,
+                    message = message,
+                    currentUid = myUid,
+                    chosenEmoji = emoji,
+                    recipientId = target.peerUserId
+                )
+                is ActiveChatTarget.Room -> repository.toggleChatMessageReaction(
+                    convId = null,
+                    roomSlug = target.slug,
+                    message = message,
+                    currentUid = myUid,
+                    chosenEmoji = emoji,
+                    recipientId = null
+                )
+            }
+            res.onFailure { err ->
+                _snackbarMessages.tryEmit(err.message ?: "Reaction update failed")
+            }
+        }
+    }
+
+    // ==================== Appearance / Day-Night Theme ====================
+
+    fun setThemePreference(preference: ThemePreference) {
+        viewModelScope.launch {
+            repository.saveThemePreference(preference)
+        }
+    }
+
+    fun toggleDayNight(isCurrentlyDark: Boolean) {
+        val next = if (isCurrentlyDark) ThemePreference.LIGHT else ThemePreference.DARK
+        setThemePreference(next)
+    }
+
     // ==================== Server Health & Authentication ====================
 
     fun saveAndCheckHealth(url: String) {
@@ -1094,9 +1260,13 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
     fun logout() {
         conversationsJob?.cancel()
         activeMessagesJob?.cancel()
+        hasInitializedAlerts = false
+        lastKnownAlertTotal = 0
+        hasInitializedConversations = false
+        lastKnownConversationTimestamp = 0L
         viewModelScope.launch {
             repository.logout()
-            _uiState.value = MainUiState()
+            _uiState.value = MainUiState(isSessionBootstrapDone = true)
             _snackbarMessages.tryEmit("Signed out cleanly")
         }
     }

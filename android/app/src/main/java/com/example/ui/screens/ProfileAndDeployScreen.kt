@@ -29,12 +29,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -69,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -78,15 +82,20 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.LaunchedEffect
 import com.example.R
 import com.example.data.model.FeedPost
 import com.example.data.model.OpenToOptions
 import com.example.data.model.ProfileUpdateRequestDto
 import com.example.data.model.SessionConfig
+import com.example.data.model.ThemePreference
 import com.example.data.model.UserProject
 import com.example.data.model.resolveMediaUrl
+import com.example.ui.components.AvatarZoomTarget
 import com.example.ui.components.EditorialAvatar
 import com.example.ui.components.OpenToPill
+import com.example.ui.components.ProfileAvatarLightboxDialog
 import com.example.ui.components.openExternalUrl
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.MainUiState
@@ -96,6 +105,7 @@ import com.example.ui.viewmodel.MainUiState
 fun ProfileAndDeployScreen(
     session: SessionConfig,
     uiState: MainUiState,
+    onSelectThemePreference: (ThemePreference) -> Unit,
     onUploadAvatar: (Uri) -> Unit,
     onUpdateProfile: (ProfileUpdateRequestDto, () -> Unit) -> Unit,
     onAddProject: (title: String, summary: String, techTagsCsv: String, linkUrl: String?, onDone: () -> Unit) -> Unit,
@@ -107,15 +117,30 @@ fun ProfileAndDeployScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Showcase & Posts, 1 = Saved, 2 = Server & Deploy
+    val canAccessServerSettings = session.canAccessServerSettings
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Showcase & Posts, 1 = Saved, 2 = Server (admin only)
     var showEditProfile by remember { mutableStateOf(false) }
     var showAddProject by remember { mutableStateOf(false) }
+    var showAvatarZoom by remember { mutableStateOf(false) }
+
+    LaunchedEffect(canAccessServerSettings) {
+        if (!canAccessServerSettings && activeTab > 1) {
+            activeTab = 0
+        }
+    }
+    val safeActiveTab = if (!canAccessServerSettings && activeTab > 1) 0 else activeTab
 
     // Zero-permission Photo Picker for Avatar upload
     val avatarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) onUploadAvatar(uri)
+    }
+
+    val launchAvatarPicker = {
+        avatarPicker.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
     }
 
     Box(
@@ -145,26 +170,25 @@ fun ProfileAndDeployScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .clickable {
-                                        avatarPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
-                                    .testTag("upload_avatar_btn")
-                            ) {
+                            Box {
                                 EditorialAvatar(
                                     name = session.currentName.ifBlank { session.currentUsername },
                                     imageUrl = resolveMediaUrl(session.baseUrl, session.currentProfilePic),
-                                    size = 64.dp
+                                    size = 64.dp,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { showAvatarZoom = true }
+                                        .testTag("own_avatar_zoom_btn")
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
-                                        .size(22.dp)
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .clickable { launchAvatarPicker() }
+                                        .testTag("upload_avatar_btn")
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
@@ -303,33 +327,101 @@ fun ProfileAndDeployScreen(
                                 }
                             }
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("profile_sign_out_btn")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sign Out & Clear Cache")
+                        }
                     }
                 }
             }
 
-            // Profile Sub-Tabs
-            item(key = "profile_subtabs") {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = activeTab == 0,
-                        onClick = { activeTab = 0 },
-                        shape = SegmentedButtonDefaults.itemShape(0, 3)
-                    ) { Text("Showcase") }
-                    SegmentedButton(
-                        selected = activeTab == 1,
-                        onClick = { activeTab = 1 },
-                        shape = SegmentedButtonDefaults.itemShape(1, 3)
-                    ) { Text("Saved") }
-                    SegmentedButton(
-                        selected = activeTab == 2,
-                        onClick = { activeTab = 2 },
-                        shape = SegmentedButtonDefaults.itemShape(2, 3),
-                        modifier = Modifier.testTag("profile_server_deploy_tab")
-                    ) { Text("Server") }
+            // Day / Night / Auto Appearance Control (visible to all users)
+            item(key = "appearance_theme_card") {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("appearance_theme_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.appearance_title),
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = stringResource(R.string.appearance_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        val modes = listOf(
+                            Triple(ThemePreference.LIGHT, stringResource(R.string.theme_mode_day), Icons.Filled.LightMode),
+                            Triple(ThemePreference.DARK, stringResource(R.string.theme_mode_night), Icons.Filled.DarkMode),
+                            Triple(ThemePreference.SYSTEM, stringResource(R.string.theme_mode_auto), Icons.Filled.BrightnessAuto)
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            modes.forEachIndexed { index, (pref, label, icon) ->
+                                SegmentedButton(
+                                    selected = session.themePreference == pref,
+                                    onClick = { onSelectThemePreference(pref) },
+                                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                                    icon = {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("theme_mode_${pref.wireValue}_btn")
+                                ) {
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            when (activeTab) {
+            // Profile Sub-Tabs (Server tab strictly visible ONLY for server admin)
+            item(key = "profile_subtabs") {
+                val tabCount = if (canAccessServerSettings) 3 else 2
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = safeActiveTab == 0,
+                        onClick = { activeTab = 0 },
+                        shape = SegmentedButtonDefaults.itemShape(0, tabCount)
+                    ) { Text("Showcase") }
+                    SegmentedButton(
+                        selected = safeActiveTab == 1,
+                        onClick = { activeTab = 1 },
+                        shape = SegmentedButtonDefaults.itemShape(1, tabCount)
+                    ) { Text("Saved") }
+                    if (canAccessServerSettings) {
+                        SegmentedButton(
+                            selected = safeActiveTab == 2,
+                            onClick = { activeTab = 2 },
+                            shape = SegmentedButtonDefaults.itemShape(2, tabCount),
+                            modifier = Modifier.testTag("profile_server_deploy_tab")
+                        ) { Text("Server") }
+                    }
+                }
+            }
+
+            when (safeActiveTab) {
                 0 -> {
                     // Showcase Projects Header
                     item(key = "projects_header") {
@@ -420,20 +512,36 @@ fun ProfileAndDeployScreen(
                 }
 
                 2 -> {
-                    item(key = "server_deploy_section") {
-                        ServerAndFreeDeploySection(
-                            session = session,
-                            uiState = uiState,
-                            onSaveAndCheckHealth = onSaveAndCheckHealth,
-                            onSignOut = onSignOut,
-                            onCopyFeedback = onCopyFeedback
-                        )
+                    if (canAccessServerSettings) {
+                        item(key = "server_deploy_section") {
+                            ServerAndFreeDeploySection(
+                                session = session,
+                                uiState = uiState,
+                                onSaveAndCheckHealth = onSaveAndCheckHealth,
+                                onSignOut = onSignOut,
+                                onCopyFeedback = onCopyFeedback
+                            )
+                        }
                     }
                 }
             }
 
             item(key = "profile_bottom_pad") { Spacer(Modifier.height(32.dp)) }
         }
+    }
+
+    if (showAvatarZoom) {
+        ProfileAvatarLightboxDialog(
+            avatar = AvatarZoomTarget(
+                name = session.currentName.ifBlank { session.currentUsername },
+                username = session.currentUsername,
+                headline = session.currentHeadline.takeIf { it.isNotBlank() },
+                imageUrl = resolveMediaUrl(session.baseUrl, session.currentProfilePic),
+                isOwnAccount = true
+            ),
+            onDismiss = { showAvatarZoom = false },
+            onChangePhoto = { launchAvatarPicker() }
+        )
     }
 
     if (showEditProfile) {
@@ -688,7 +796,7 @@ private fun EditCraftProfileDialog(
     var headline by remember { mutableStateOf(session.currentHeadline) }
     var bio by remember { mutableStateOf(session.currentBio) }
     var location by remember { mutableStateOf(session.currentLocation) }
-    var openTo by remember { mutableStateOf(session.currentOpenTo) }
+    var openTo by remember { mutableStateOf(OpenToOptions.toDisplay(session.currentOpenTo).orEmpty()) }
     var website by remember { mutableStateOf(session.currentWebsiteUrl) }
     var github by remember { mutableStateOf(session.currentGithubUrl) }
     var linkedin by remember { mutableStateOf(session.currentLinkedinUrl) }
@@ -722,10 +830,9 @@ private fun EditCraftProfileDialog(
                     Text("Open To", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OpenToOptions.all.forEach { option ->
-                            val isChosen = OpenToOptions.matches(openTo, option)
                             FilterChip(
-                                selected = isChosen,
-                                onClick = { openTo = if (isChosen) "" else option },
+                                selected = openTo == option,
+                                onClick = { openTo = if (openTo == option) "" else option },
                                 label = { Text(option) }
                             )
                         }
@@ -766,7 +873,7 @@ private fun EditCraftProfileDialog(
                             headline = headline.trim(),
                             bio = bio.trim(),
                             location = location.trim(),
-                            openTo = OpenToOptions.toWire(openTo) ?: "none",
+                            openTo = openTo.trim().ifBlank { "none" },
                             websiteUrl = website.trim().takeIf { it.isNotBlank() },
                             githubUrl = github.trim().takeIf { it.isNotBlank() },
                             linkedinUrl = linkedin.trim().takeIf { it.isNotBlank() },

@@ -6,6 +6,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,8 @@ import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -66,10 +69,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.model.FeedPost
 import com.example.data.model.FeedTab
 import com.example.data.model.OpenToOptions
@@ -86,6 +94,8 @@ fun FeedScreen(
     session: SessionConfig,
     posts: List<FeedPost>,
     uiState: MainUiState,
+    isDarkTheme: Boolean,
+    onToggleDayNight: () -> Unit,
     onSelectTab: (FeedTab) -> Unit,
     onToggleBookmarksShortcut: () -> Unit,
     onSelectPostType: (PostType?) -> Unit,
@@ -100,12 +110,12 @@ fun FeedScreen(
     onToggleLike: (FeedPost) -> Unit,
     onToggleBookmark: (FeedPost) -> Unit,
     onRepostClick: (FeedPost) -> Unit,
+    onSharePost: (FeedPost) -> Unit,
     onDeletePost: (Int) -> Unit,
     onReportPost: (Int, String) -> Unit,
     onOpenNotifications: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     var showSearchBar by remember { mutableStateOf(false) }
     var reportTargetPostId by remember { mutableStateOf<Int?>(null) }
 
@@ -135,21 +145,48 @@ fun FeedScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (uiState.showBookmarksOnly) "Saved Bookmarks" else "BlogIn",
-                                    style = MaterialTheme.typography.displaySmall,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
-                                Text(
-                                    text = session.currentHeadline.ifBlank { "@${session.currentUsername} · Niche Craft Network" },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (!uiState.showBookmarksOnly) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_blogin_brand_mark),
+                                        contentDescription = stringResource(R.string.app_name),
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (uiState.showBookmarksOnly) "Saved Bookmarks" else "BlogIn",
+                                        style = MaterialTheme.typography.displaySmall,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = session.currentHeadline.ifBlank { "@${session.currentUsername} · Niche Craft Network" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = onToggleDayNight,
+                                    modifier = Modifier.testTag("feed_theme_toggle_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                                        contentDescription = stringResource(R.string.cd_toggle_theme)
+                                    )
+                                }
                                 IconButton(
                                     onClick = { showSearchBar = !showSearchBar },
                                     modifier = Modifier.testTag("feed_search_toggle_btn")
@@ -381,16 +418,7 @@ fun FeedScreen(
                             onToggleBookmark = { onToggleBookmark(post) },
                             onOpenComments = { onPostClick(post) },
                             onRepostClick = { onRepostClick(post) },
-                            onShareClick = {
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(
-                                        Intent.EXTRA_TEXT,
-                                        "${post.title}\n\n${post.content}\n\n— @${post.authorUsername} on BlogIn"
-                                    )
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share Post"))
-                            },
+                            onShareClick = { onSharePost(post) },
                             onHashtagClick = { tag -> onSelectHashtag(tag) },
                             onDeletePost = if (post.authorId == session.currentUserId) {
                                 { onDeletePost(post.id) }

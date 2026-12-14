@@ -47,7 +47,7 @@ object OpenToOptions {
         "Freelance"
     )
 
-    private val labelToWire = mapOf(
+    private val displayToWire = mapOf(
         "collaborating" to "collaborating",
         "hiring" to "hiring",
         "open to work" to "open_to_work",
@@ -55,36 +55,41 @@ object OpenToOptions {
         "mentoring" to "mentoring",
         "feedback" to "feedback",
         "freelance" to "freelance",
-        "learning" to "learning",
         "none" to "none"
     )
 
-    private val wireToLabel = mapOf(
+    private val wireToDisplay = mapOf(
         "collaborating" to "Collaborating",
         "hiring" to "Hiring",
         "open_to_work" to "Open to work",
+        "open to work" to "Open to work",
         "mentoring" to "Mentoring",
         "feedback" to "Feedback",
-        "freelance" to "Freelance",
-        "learning" to "Learning"
+        "freelance" to "Freelance"
     )
 
     fun toWire(value: String?): String? {
-        val cleaned = value?.trim()?.lowercase()?.replace('_', ' ')?.replace('-', ' ')
-            ?.replace(Regex("\\s+"), " ")
-            ?.takeIf { it.isNotBlank() } ?: return null
-        return labelToWire[cleaned] ?: cleaned.replace(' ', '_')
+        val clean = value?.trim() ?: return null
+        if (clean.isBlank()) return null
+        val lower = clean.lowercase()
+        return displayToWire[lower] ?: lower.replace(Regex("\\s+"), "_")
     }
 
-    fun toLabel(value: String?): String {
-        val wire = toWire(value) ?: return ""
-        return wireToLabel[wire] ?: value.orEmpty()
+    fun toDisplay(value: String?): String? {
+        val clean = value?.trim() ?: return null
+        if (clean.isBlank() || clean.equals("none", ignoreCase = true)) return null
+        return wireToDisplay[clean.lowercase()] ?: clean
     }
+}
 
-    fun matches(a: String?, b: String?): Boolean {
-        val wa = toWire(a)
-        val wb = toWire(b)
-        return wa != null && wa == wb
+enum class ThemePreference(val wireValue: String, val label: String) {
+    SYSTEM("system", "Auto"),
+    LIGHT("light", "Day"),
+    DARK("dark", "Night");
+
+    companion object {
+        fun fromWire(value: String?): ThemePreference =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: SYSTEM
     }
 }
 
@@ -100,6 +105,7 @@ data class SessionConfig(
     val accessToken: String = "",
     val refreshToken: String = "",
     val fcmDeviceToken: String = "",
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val currentUserId: Int = -1,
     val currentUsername: String = "",
     val currentName: String = "",
@@ -116,6 +122,7 @@ data class SessionConfig(
     val currentProfilePic: String? = null,
     val currentIsPrivate: Boolean = false,
     val currentIsVerified: Boolean = false,
+    val isServerAdmin: Boolean = false,
     val followersCount: Int = 0,
     val followingCount: Int = 0,
     val postsCount: Int = 0,
@@ -124,10 +131,13 @@ data class SessionConfig(
 ) {
     val isServerConfigured: Boolean get() = baseUrl.isNotBlank()
     val isAuthenticated: Boolean get() = baseUrl.isNotBlank() && accessToken.isNotBlank()
+    val canAccessServerSettings: Boolean
+        get() = isServerAdmin || currentEmail.trim().equals(SERVER_ADMIN_EMAIL, ignoreCase = true)
 
     companion object {
         const val DEFAULT_BASE_URL = "https://blogram-api.onrender.com"
         const val EMULATOR_BASE_URL = "http://10.0.2.2:8000"
+        const val SERVER_ADMIN_EMAIL = "himanshug092003@gmail.com"
     }
 }
 
@@ -146,6 +156,7 @@ data class RepostSummary(
     val postType: PostType,
     val imageUrl: String?,
     val publishedAt: String?,
+    val shareUrl: String? = null,
     val authorUsername: String,
     val authorName: String,
     val authorHeadline: String?,
@@ -170,6 +181,7 @@ data class FeedPost(
     val isLiked: Boolean = false,
     val isBookmarked: Boolean = false,
     val publishedAt: String? = null,
+    val shareUrl: String? = null,
     val authorId: Int,
     val authorUsername: String,
     val authorName: String,
@@ -384,6 +396,7 @@ data class UserMeDto(
     @Json(name = "profile_pic") val profilePic: String? = null,
     @Json(name = "is_private") val isPrivate: Boolean? = false,
     @Json(name = "is_verified") val isVerified: Boolean? = false,
+    @Json(name = "is_server_admin") val isServerAdmin: Boolean? = false,
     val skills: List<String>? = emptyList(),
     @Json(name = "preferred_hashtags") val preferredHashtags: List<String>? = emptyList(),
     @Json(name = "followers_count") val followersCount: Int? = 0,
@@ -415,6 +428,11 @@ data class ProfileUpdateRequestDto(
 data class ProfileUpdateResponseDto(
     val message: String? = null,
     val user: UserMeDto? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class AvatarUrlRequestDto(
+    val url: String
 )
 
 @JsonClass(generateAdapter = true)
@@ -483,6 +501,7 @@ data class PostRepostDto(
     @Json(name = "image_url") val imageUrl: String? = null,
     val attachments: List<AttachmentItemDto>? = emptyList(),
     @Json(name = "published_at") val publishedAt: String? = null,
+    @Json(name = "share_url") val shareUrl: String? = null,
     val user: UserSummaryDto? = null
 )
 
@@ -495,6 +514,7 @@ data class PostDto(
     val visibility: String? = "public",
     val published: Boolean? = true,
     @Json(name = "published_at") val publishedAt: String? = null,
+    @Json(name = "share_url") val shareUrl: String? = null,
     @Json(name = "image_url") val imageUrl: String? = null,
     val attachments: List<AttachmentItemDto>? = emptyList(),
     val hashtags: String? = null,
@@ -508,6 +528,16 @@ data class PostDto(
     @Json(name = "user_id") val userId: Int? = null,
     val user: UserSummaryDto? = null,
     @Json(name = "repost_of") val repostOf: PostRepostDto? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class SharePostResponseDto(
+    @Json(name = "post_id") val postId: Int,
+    @Json(name = "share_url") val shareUrl: String,
+    @Json(name = "deep_link") val deepLink: String? = null,
+    val title: String? = null,
+    @Json(name = "author_username") val authorUsername: String? = null,
+    @Json(name = "share_text") val shareText: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -590,6 +620,56 @@ data class SearchUsersResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class MediaSignRequestDto(
+    val filename: String,
+    @Json(name = "mime_type") val mimeType: String,
+    @Json(name = "total_size") val totalSize: Long,
+    val folder: String = "posts"
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaSignResponseDto(
+    val provider: String? = null, // "cloudinary" | "r2" | "b2" | "s3"
+    val method: String? = "POST", // "POST" | "PUT"
+    @Json(name = "upload_url") val uploadUrl: String,
+    val fields: Map<String, String>? = null,
+    val headers: Map<String, String>? = null,
+    @Json(name = "public_url") val publicUrl: String? = null,
+    @Json(name = "asset_url") val assetUrl: String? = null,
+    @Json(name = "file_url") val fileUrl: String? = null,
+    @Json(name = "public_id") val publicId: String? = null,
+    @Json(name = "storage_key") val storageKey: String? = null,
+    @Json(name = "object_key") val objectKey: String? = null,
+    val key: String? = null,
+    @Json(name = "resource_type") val resourceType: String? = null,
+    @Json(name = "chunk_size") val chunkSize: Int? = null,
+    @Json(name = "upload_id") val uploadId: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaConfirmRequestDto(
+    val url: String,
+    val type: String,
+    val name: String? = null,
+    @Json(name = "mime_type") val mimeType: String? = null,
+    val size: Int? = null,
+    val folder: String? = null,
+    val provider: String? = null,
+    @Json(name = "public_id") val publicId: String? = null,
+    @Json(name = "storage_key") val storageKey: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaConfirmResponseDto(
+    val attachment: AttachmentItemDto? = null,
+    val url: String? = null,
+    val type: String? = null,
+    val name: String? = null,
+    @Json(name = "mime_type") val mimeType: String? = null,
+    val size: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
 data class UploadBatchResponseDto(
     val count: Int = 0,
     val storage: String? = null,
@@ -628,52 +708,6 @@ data class UploadCompleteResponseDto(
     val name: String? = null,
     @Json(name = "mime_type") val mimeType: String? = null,
     val size: Int? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class MediaSignRequestDto(
-    val filename: String,
-    @Json(name = "mime_type") val mimeType: String? = null,
-    val folder: String = "posts",
-    @Json(name = "total_size") val totalSize: Long? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class MediaSignResponseDto(
-    val provider: String = "cloudinary",
-    val method: String = "POST",
-    @Json(name = "upload_url") val uploadUrl: String,
-    @Json(name = "public_url") val publicUrl: String? = null,
-    val headers: Map<String, String> = emptyMap(),
-    val fields: Map<String, String> = emptyMap(),
-    @Json(name = "session_id") val sessionId: String? = null,
-    @Json(name = "attachment_type") val attachmentType: String? = null,
-    @Json(name = "resource_type") val resourceType: String? = null,
-    @Json(name = "recommended_chunk_bytes") val recommendedChunkBytes: Int? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class MediaConfirmRequestDto(
-    val url: String,
-    val filename: String,
-    @Json(name = "mime_type") val mimeType: String,
-    val folder: String = "posts",
-    val size: Int = 0,
-    @Json(name = "session_id") val sessionId: String? = null,
-    val storage: String? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class MediaConfirmResponseDto(
-    val url: String? = null,
-    val storage: String? = null,
-    @Json(name = "session_id") val sessionId: String? = null,
-    val attachment: AttachmentItemDto? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class AvatarUrlRequestDto(
-    val url: String
 )
 
 @JsonClass(generateAdapter = true)
@@ -729,6 +763,32 @@ data class ChatMessageDeletedRequestDto(
     @Json(name = "conversation_id") val conversationId: String,
     @Json(name = "message_id") val messageId: String,
     @Json(name = "recipient_id") val recipientId: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaDeleteRequestDto(
+    val url: String,
+    @Json(name = "session_id") val sessionId: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatAttachmentDeletedRequestDto(
+    @Json(name = "conversation_id") val conversationId: String? = null,
+    @Json(name = "room_slug") val roomSlug: String? = null,
+    @Json(name = "message_id") val messageId: String,
+    @Json(name = "attachment_url") val attachmentUrl: String,
+    @Json(name = "remaining_count") val remainingCount: Int = 0,
+    @Json(name = "recipient_id") val recipientId: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatReactionRequestDto(
+    @Json(name = "recipient_id") val recipientId: Int? = null,
+    @Json(name = "conversation_id") val conversationId: String? = null,
+    @Json(name = "room_slug") val roomSlug: String? = null,
+    @Json(name = "message_id") val messageId: String,
+    val emoji: String? = null,
+    @Json(name = "message_preview") val messagePreview: String? = null
 )
 
 @JsonClass(generateAdapter = true)

@@ -11,13 +11,14 @@ import com.example.data.local.CachedCreatorEntity
 import com.example.data.local.CachedPostEntity
 import com.example.data.local.ServerConfigStore
 import com.example.data.model.AppNotification
-import com.example.data.model.AuthResponseDto
 import com.example.data.model.AttachmentItem
 import com.example.data.model.AttachmentItemDto
 import com.example.data.model.AvatarUrlRequestDto
 import com.example.data.model.BookmarkResponseDto
+import com.example.data.model.ChatAttachmentDeletedRequestDto
 import com.example.data.model.ChatMessageDeletedRequestDto
 import com.example.data.model.ChatNotifyRequestDto
+import com.example.data.model.ChatReactionRequestDto
 import com.example.data.model.CommentCreateRequestDto
 import com.example.data.model.CommentUpdateRequestDto
 import com.example.data.model.CreatorProfile
@@ -39,7 +40,9 @@ import com.example.data.model.RateResponseDto
 import com.example.data.model.ReportRequestDto
 import com.example.data.model.RepostSummary
 import com.example.data.model.SessionConfig
+import com.example.data.model.SharePostResponseDto
 import com.example.data.model.SignupRequestDto
+import com.example.data.model.ThemePreference
 import com.example.data.model.TrendingTag
 import com.example.data.model.UserMeDto
 import com.example.data.model.UserProfileDto
@@ -66,8 +69,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
 import retrofit2.HttpException
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
@@ -167,6 +168,7 @@ class BlogInRepository(
                 isLiked = post.isLiked,
                 isBookmarked = post.isBookmarked,
                 publishedAt = post.publishedAt,
+                shareUrl = post.shareUrl,
                 authorId = post.authorId,
                 authorUsername = post.authorUsername,
                 authorName = creator?.name ?: post.authorName,
@@ -226,6 +228,10 @@ class BlogInRepository(
         configStore.saveBaseUrl(cleaned)
     }
 
+    suspend fun saveThemePreference(preference: ThemePreference) {
+        configStore.saveThemePreference(preference)
+    }
+
     suspend fun checkHealth(overrideUrl: String? = null): HealthCheckResult = withContext(Dispatchers.IO) {
         val previousUrl = cachedBaseUrl.get()
         if (!overrideUrl.isNullOrBlank()) {
@@ -280,7 +286,8 @@ class BlogInRepository(
     suspend fun signup(request: SignupRequestDto): Result<UserMeDto> = withContext(Dispatchers.IO) {
         runCatching {
             syncRuntimeCredentials()
-            val authRes = api.signup(request)
+            val normalized = request.copy(openTo = OpenToOptions.toWire(request.openTo))
+            val authRes = api.signup(normalized)
             cachedAccessToken.set(authRes.accessToken)
             cachedRefreshToken.set(authRes.refreshToken.orEmpty())
             configStore.saveTokens(authRes.accessToken, authRes.refreshToken)
@@ -478,18 +485,16 @@ class BlogInRepository(
             val session = syncRuntimeCredentials()
             val textPlain = "text/plain".toMediaTypeOrNull()
 
-            // Upload attachments directly to Cloudinary/R2 via signed upload target (0 media bytes via Render)
+            // Direct-to-storage signed uploads (with 503-only legacy fallback inside ResumableUploader).
+            // Always send attachments_json (no multipart files fallback on /posts/).
             var attachmentsJsonBody: okhttp3.RequestBody? = null
-            val directParts: List<MultipartBody.Part> = emptyList()
 
             if (mediaSelections.isNotEmpty()) {
                 val uploadedAttachments = uploader.uploadAttachments(
                     selections = mediaSelections,
                     folder = "posts",
                     onProgress = onUploadProgress
-                ).getOrElse { err ->
-                    return@withContext Result.failure(err)
-                }
+                ).getOrThrow()
                 if (uploadedAttachments.isNotEmpty()) {
                     attachmentsJsonBody = attachmentsListAdapter.toJson(uploadedAttachments).toRequestBody(textPlain)
                 }
@@ -505,7 +510,7 @@ class BlogInRepository(
                 visibility = visibility.toRequestBody(textPlain),
                 repostOfId = repostOfId?.toString()?.toRequestBody(textPlain),
                 attachmentsJson = attachmentsJsonBody,
-                files = directParts
+                files = emptyList()
             )
 
             val creator = database.creatorDao().getCreatorById(created.user?.id ?: created.userId ?: session.currentUserId)
@@ -572,6 +577,31 @@ class BlogInRepository(
         runCatching {
             syncRuntimeCredentials()
             api.reportPost(postId, ReportRequestDto(reason.trim())).message ?: "Report submitted"
+        }
+    }
+
+    suspend fun generateShareLink(post: FeedPost): Result<SharePostResponseDto> = withContext(Dispatchers.IO) {
+        val session = syncRuntimeCredentials()
+        val base = session.baseUrl.ifBlank { SessionConfig.DEFAULT_BASE_URL }.trimEnd('/')
+        try {
+            val res = api.generatePostShareLink(post.id)
+            Result.success(res)
+        } catch (_: Exception) {
+            val fallbackUrl = post.shareUrl?.takeIf { it.isNotBlank() } ?: "$base/p/${post.id}"
+            val fallbackText = buildString {
+                if (post.title.isNotBlank()) append("${post.title}\n")
+                append("by @${post.authorUsername} on BlogIn\n$fallbackUrl")
+            }
+            Result.success(
+                SharePostResponseDto(
+                    postId = post.id,
+                    shareUrl = fallbackUrl,
+                    deepLink = "blogin://post/${post.id}",
+                    title = post.title,
+                    authorUsername = post.authorUsername,
+                    shareText = fallbackText
+                )
+            )
         }
     }
 
@@ -656,7 +686,12 @@ class BlogInRepository(
     suspend fun updateMyProfile(body: ProfileUpdateRequestDto): Result<UserMeDto> = withContext(Dispatchers.IO) {
         runCatching {
             syncRuntimeCredentials()
-            val res = api.updateMyProfile(body)
+            val normalizedOpenTo = when {
+                body.openTo == null -> null
+                body.openTo.isBlank() || body.openTo.equals("none", ignoreCase = true) -> "none"
+                else -> OpenToOptions.toWire(body.openTo) ?: "none"
+            }
+            val res = api.updateMyProfile(body.copy(openTo = normalizedOpenTo))
             val updated = res.user ?: api.getCurrentUser()
             configStore.saveUserProfile(updated)
             updated
@@ -676,13 +711,17 @@ class BlogInRepository(
         runCatching {
             syncRuntimeCredentials()
             val selection = uploader.inspectUri(uri)
-            val direct = uploader.uploadSingleDirectOrNullOnUnconfigured(selection, folder = "avatars")
-            val res = if (direct != null) {
-                api.setAvatarUrl(AvatarUrlRequestDto(url = direct.url))
-            } else {
-                val parts = uploader.buildMultipartParts(listOf(selection), fieldName = "file")
-                val part = parts.firstOrNull() ?: throw IOException("Could not read selected avatar image")
-                api.uploadAvatar(part)
+            val res = try {
+                val uploaded = uploader.uploadSingleDirectSigned(selection = selection, folder = "avatars")
+                api.updateAvatarUrl(AvatarUrlRequestDto(url = uploaded.url))
+            } catch (httpErr: HttpException) {
+                if (httpErr.code() == 503) {
+                    val parts = uploader.buildMultipartParts(listOf(selection), fieldName = "file")
+                    val part = parts.firstOrNull() ?: throw IOException("Could not read selected avatar image")
+                    api.uploadAvatarMultipart(part)
+                } else {
+                    throw httpErr
+                }
             }
             val updated = res.user ?: api.getCurrentUser()
             configStore.saveUserProfile(updated)
@@ -1130,6 +1169,76 @@ class BlogInRepository(
         res
     }
 
+    suspend fun deleteChatMessageAttachment(
+        convId: String?,
+        roomSlug: String?,
+        message: ChatMessage,
+        attachmentUrl: String,
+        recipientId: Int?
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        syncRuntimeCredentials()
+        val res = chatManager.deleteMessageAttachment(
+            convId = convId,
+            roomSlug = roomSlug,
+            message = message,
+            attachmentUrl = attachmentUrl
+        )
+        res.onSuccess { remainingCount ->
+            runCatching {
+                api.notifyChatAttachmentDeleted(
+                    ChatAttachmentDeletedRequestDto(
+                        conversationId = convId,
+                        roomSlug = roomSlug,
+                        messageId = message.id,
+                        attachmentUrl = attachmentUrl,
+                        remainingCount = remainingCount,
+                        recipientId = recipientId
+                    )
+                )
+            }
+        }
+        res
+    }
+
+    suspend fun toggleChatMessageReaction(
+        convId: String?,
+        roomSlug: String?,
+        message: ChatMessage,
+        currentUid: String,
+        chosenEmoji: String,
+        recipientId: Int?
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        syncRuntimeCredentials()
+        val existingMyEmoji = message.reactions[currentUid]
+        val res = chatManager.toggleMessageReaction(
+            convId = convId,
+            roomSlug = roomSlug,
+            messageId = message.id,
+            currentUid = currentUid,
+            chosenEmoji = chosenEmoji,
+            existingMyEmoji = existingMyEmoji
+        )
+        res.onSuccess { appliedEmoji ->
+            if (appliedEmoji != null && !convId.isNullOrBlank() && recipientId != null) {
+                val preview = message.text.trim().takeIf { it.isNotBlank() }?.take(80)
+                    ?: if (message.attachments.isNotEmpty()) "an attachment" else "a message"
+                runCatching {
+                    api.notifyChatReaction(
+                        ChatReactionRequestDto(
+                            recipientId = recipientId,
+                            conversationId = convId,
+                            roomSlug = roomSlug,
+                            messageId = message.id,
+                            emoji = appliedEmoji,
+                            messagePreview = preview
+                        )
+                    )
+                }
+            }
+        }
+        res
+    }
+
     // ==================== Private Mapping Helpers ====================
 
     private fun PostDto.toCachedEntity(
@@ -1155,6 +1264,7 @@ class BlogInRepository(
             isLiked = isLiked ?: false,
             isBookmarked = isBookmarked ?: false,
             publishedAt = publishedAt,
+            shareUrl = shareUrl,
             authorId = authorId,
             authorUsername = authorUsername,
             authorName = authorName,
@@ -1199,6 +1309,7 @@ class BlogInRepository(
             isLiked = isLiked ?: false,
             isBookmarked = isBookmarked ?: false,
             publishedAt = publishedAt,
+            shareUrl = shareUrl,
             authorId = aId,
             authorUsername = aUsername,
             authorName = aName,
@@ -1219,6 +1330,7 @@ class BlogInRepository(
         postType = PostType.fromApi(postType),
         imageUrl = resolveMediaUrl(baseUrl, imageUrl ?: attachments?.firstOrNull { it.type == "image" }?.url),
         publishedAt = publishedAt,
+        shareUrl = shareUrl,
         authorUsername = user?.username ?: "member",
         authorName = user?.name?.takeIf { it.isNotBlank() } ?: user?.username ?: "Member",
         authorHeadline = user?.headline,
@@ -1265,46 +1377,13 @@ class BlogInRepository(
     }
 
     companion object {
-        private fun extractDetailMessage(rawBody: String): String? {
-            if (rawBody.isBlank()) return null
-            runCatching {
-                val json = JSONObject(rawBody)
-                val rawDetail = json.opt("detail")
-                when (rawDetail) {
-                    is String -> rawDetail.takeIf { it.isNotBlank() }?.let { return it }
-                    is JSONArray -> {
-                        val parts = buildList {
-                            for (i in 0 until minOf(rawDetail.length(), 3)) {
-                                val item = rawDetail.optJSONObject(i) ?: continue
-                                val msg = item.optString("msg").takeIf { it.isNotBlank() } ?: continue
-                                val locArr = item.optJSONArray("loc")
-                                val loc = buildList {
-                                    if (locArr != null) {
-                                        for (j in 0 until locArr.length()) {
-                                            val seg = locArr.optString(j)
-                                            if (seg.isNotBlank() && seg != "body" && seg != "query") {
-                                                add(seg)
-                                            }
-                                        }
-                                    }
-                                }.joinToString(".")
-                                add(if (loc.isNotBlank()) "$loc: $msg" else msg)
-                            }
-                        }
-                        if (parts.isNotEmpty()) return parts.joinToString("; ")
-                    }
-                }
-            }
-            return Regex("\"detail\"\\s*:\\s*\"([^\"]+)\"").find(rawBody)?.groupValues?.getOrNull(1)
-        }
-
         fun formatApiError(error: Throwable): String = when (error) {
             is HttpException -> {
                 val code = error.code()
                 val rawBody = runCatching { error.response()?.errorBody()?.string() }.getOrNull().orEmpty()
-                val detail = extractDetailMessage(rawBody)
+                val parsedDetail = parseFastApiDetail(rawBody)
                 when {
-                    !detail.isNullOrBlank() -> "HTTP $code: $detail"
+                    !parsedDetail.isNullOrBlank() -> "HTTP $code: $parsedDetail"
                     code == 401 -> "HTTP 401: Session expired. Please sign in again."
                     code == 404 -> "HTTP 404: Resource not found on your BlogIn API."
                     code == 503 -> "HTTP 503: Optional service (e.g. Firebase) is not enabled on the server."
@@ -1313,6 +1392,32 @@ class BlogInRepository(
             }
             is IOException -> error.message ?: "Network unreachable. Check your server URL."
             else -> error.message ?: "Unexpected error"
+        }
+
+        private fun parseFastApiDetail(rawBody: String): String? {
+            if (rawBody.isBlank()) return null
+            return runCatching {
+                val root = org.json.JSONObject(rawBody)
+                when (val detail = root.opt("detail")) {
+                    is String -> detail.takeIf { it.isNotBlank() }
+                    is org.json.JSONArray -> {
+                        val messages = mutableListOf<String>()
+                        for (i in 0 until detail.length()) {
+                            val item = detail.optJSONObject(i) ?: continue
+                            val msg = item.optString("msg").takeIf { it.isNotBlank() }
+                            val locArr = item.optJSONArray("loc")
+                            val field = if (locArr != null && locArr.length() > 0) {
+                                locArr.optString(locArr.length() - 1)
+                            } else ""
+                            if (msg != null) {
+                                messages += if (field.isNotBlank() && field != "body") "$field: $msg" else msg
+                            }
+                        }
+                        messages.take(3).joinToString(" · ").takeIf { it.isNotBlank() }
+                    }
+                    else -> null
+                }
+            }.getOrNull() ?: Regex("\"detail\"\\s*:\\s*\"([^\"]+)\"").find(rawBody)?.groupValues?.getOrNull(1)
         }
     }
 }

@@ -37,6 +37,7 @@ data class ChatMessage(
     val sharedPostId: Int? = null,
     val deletedFor: List<String> = emptyList(),
     val isDeleted: Boolean = false,
+    val reactions: Map<String, String> = emptyMap(),
     val createdAtMillis: Long = 0L,
     val editedAtMillis: Long? = null
 )
@@ -201,6 +202,16 @@ class FirebaseChatManager(private val context: Context) {
                             is Number -> ts.toLong()
                             else -> null
                         }
+                        val rawReactions = (doc.get("reactions") as? Map<*, *>)
+                            ?.entries
+                            ?.mapNotNull { entry ->
+                                val key = entry.key?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                                val value = entry.value?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                                key to value
+                            }
+                            ?.toMap()
+                            .orEmpty()
+
                         ChatMessage(
                             id = doc.id,
                             senderId = doc.getString("senderId").orEmpty(),
@@ -210,6 +221,7 @@ class FirebaseChatManager(private val context: Context) {
                             sharedPostId = (doc.get("sharedPostId") as? Number)?.toInt(),
                             deletedFor = deletedFor,
                             isDeleted = doc.getBoolean("isDeleted") ?: false,
+                            reactions = rawReactions,
                             createdAtMillis = createdAt,
                             editedAtMillis = editedAt
                         )
@@ -368,6 +380,109 @@ class FirebaseChatManager(private val context: Context) {
                 }
             }
             Unit
+        }
+    }
+
+    suspend fun deleteMessageAttachment(
+        convId: String?,
+        roomSlug: String?,
+        message: ChatMessage,
+        attachmentUrl: String
+    ): Result<Int> {
+        if (!isFirebaseAvailable()) return Result.failure(IllegalStateException("Firebase unavailable"))
+        return runCatching {
+            val db = FirebaseFirestore.getInstance()
+            val ref = when {
+                !convId.isNullOrBlank() -> db.collection("conversations").document(convId).collection("messages").document(message.id)
+                !roomSlug.isNullOrBlank() -> db.collection("rooms").document(roomSlug).collection("messages").document(message.id)
+                else -> throw IllegalArgumentException("Missing conversation or room id")
+            }
+
+            val remaining = message.attachments.filterNot { it.url == attachmentUrl }
+            val remainingMaps = remaining.map {
+                mapOf(
+                    "url" to it.url,
+                    "type" to it.type,
+                    "name" to it.name,
+                    "mime_type" to it.mimeType,
+                    "size" to it.size
+                )
+            }
+
+            if (remaining.isEmpty() && message.text.isBlank() && message.sharedPostId == null) {
+                ref.update(
+                    mapOf(
+                        "isDeleted" to true,
+                        "attachments" to emptyList<Any>(),
+                        "text" to "",
+                        "editedAt" to FieldValue.serverTimestamp()
+                    )
+                ).awaitTask()
+
+                if (!convId.isNullOrBlank()) {
+                    runCatching {
+                        db.collection("conversations").document(convId).set(
+                            mapOf(
+                                "lastMessage" to "This message was deleted",
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            ),
+                            SetOptions.merge()
+                        ).awaitTask()
+                    }
+                }
+            } else {
+                ref.update(
+                    mapOf(
+                        "attachments" to remainingMaps,
+                        "editedAt" to FieldValue.serverTimestamp()
+                    )
+                ).awaitTask()
+
+                if (!convId.isNullOrBlank() && message.text.isBlank()) {
+                    val preview = when {
+                        remaining.isNotEmpty() -> "Sent ${remaining.size} attachment(s)"
+                        message.sharedPostId != null -> "Shared a post"
+                        else -> "This message was deleted"
+                    }
+                    runCatching {
+                        db.collection("conversations").document(convId).set(
+                            mapOf(
+                                "lastMessage" to preview,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            ),
+                            SetOptions.merge()
+                        ).awaitTask()
+                    }
+                }
+            }
+            remaining.size
+        }
+    }
+
+    suspend fun toggleMessageReaction(
+        convId: String?,
+        roomSlug: String?,
+        messageId: String,
+        currentUid: String,
+        chosenEmoji: String,
+        existingMyEmoji: String?
+    ): Result<String?> {
+        if (!isFirebaseAvailable()) return Result.failure(IllegalStateException("Firebase unavailable"))
+        if (currentUid.isBlank()) return Result.failure(IllegalStateException("User not authenticated with Firebase"))
+        return runCatching {
+            val db = FirebaseFirestore.getInstance()
+            val ref = when {
+                !convId.isNullOrBlank() -> db.collection("conversations").document(convId).collection("messages").document(messageId)
+                !roomSlug.isNullOrBlank() -> db.collection("rooms").document(roomSlug).collection("messages").document(messageId)
+                else -> throw IllegalArgumentException("Missing conversation or room id")
+            }
+            if (existingMyEmoji == chosenEmoji) {
+                ref.update("reactions.$currentUid", FieldValue.delete()).awaitTask()
+                null
+            } else {
+                ref.update("reactions.$currentUid", chosenEmoji).awaitTask()
+                chosenEmoji
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.SessionConfig
+import com.example.data.model.ThemePreference
 import com.example.data.model.UserMeDto
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -24,6 +25,7 @@ class ServerConfigStore(private val context: Context) {
         val ACCESS_TOKEN = stringPreferencesKey("access_token")
         val REFRESH_TOKEN = stringPreferencesKey("refresh_token")
         val FCM_DEVICE_TOKEN = stringPreferencesKey("fcm_device_token")
+        val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
         val USER_ID = intPreferencesKey("user_id")
         val USERNAME = stringPreferencesKey("username")
         val NAME = stringPreferencesKey("name")
@@ -40,6 +42,7 @@ class ServerConfigStore(private val context: Context) {
         val PROFILE_PIC = stringPreferencesKey("profile_pic")
         val IS_PRIVATE = booleanPreferencesKey("is_private")
         val IS_VERIFIED = booleanPreferencesKey("is_verified")
+        val IS_SERVER_ADMIN = booleanPreferencesKey("is_server_admin")
         val FOLLOWERS_COUNT = intPreferencesKey("followers_count")
         val FOLLOWING_COUNT = intPreferencesKey("following_count")
         val POSTS_COUNT = intPreferencesKey("posts_count")
@@ -53,6 +56,7 @@ class ServerConfigStore(private val context: Context) {
             accessToken = prefs[Keys.ACCESS_TOKEN].orEmpty(),
             refreshToken = prefs[Keys.REFRESH_TOKEN].orEmpty(),
             fcmDeviceToken = prefs[Keys.FCM_DEVICE_TOKEN].orEmpty(),
+            themePreference = ThemePreference.fromWire(prefs[Keys.THEME_PREFERENCE]),
             currentUserId = prefs[Keys.USER_ID] ?: -1,
             currentUsername = prefs[Keys.USERNAME].orEmpty(),
             currentName = prefs[Keys.NAME].orEmpty(),
@@ -69,6 +73,7 @@ class ServerConfigStore(private val context: Context) {
             currentProfilePic = prefs[Keys.PROFILE_PIC],
             currentIsPrivate = prefs[Keys.IS_PRIVATE] ?: false,
             currentIsVerified = prefs[Keys.IS_VERIFIED] ?: false,
+            isServerAdmin = prefs[Keys.IS_SERVER_ADMIN] ?: false,
             followersCount = prefs[Keys.FOLLOWERS_COUNT] ?: 0,
             followingCount = prefs[Keys.FOLLOWING_COUNT] ?: 0,
             postsCount = prefs[Keys.POSTS_COUNT] ?: 0,
@@ -100,6 +105,12 @@ class ServerConfigStore(private val context: Context) {
         }
     }
 
+    suspend fun saveThemePreference(preference: ThemePreference) {
+        context.blogInDataStore.edit { prefs ->
+            prefs[Keys.THEME_PREFERENCE] = preference.wireValue
+        }
+    }
+
     suspend fun saveUserProfile(user: UserMeDto) {
         context.blogInDataStore.edit { prefs ->
             prefs[Keys.USER_ID] = user.id
@@ -122,6 +133,7 @@ class ServerConfigStore(private val context: Context) {
             }
             prefs[Keys.IS_PRIVATE] = user.isPrivate ?: false
             prefs[Keys.IS_VERIFIED] = user.isVerified ?: false
+            prefs[Keys.IS_SERVER_ADMIN] = user.isServerAdmin ?: false
             prefs[Keys.FOLLOWERS_COUNT] = user.followersCount ?: 0
             prefs[Keys.FOLLOWING_COUNT] = user.followingCount ?: 0
             prefs[Keys.POSTS_COUNT] = user.postsCount ?: 0
@@ -134,12 +146,16 @@ class ServerConfigStore(private val context: Context) {
         context.blogInDataStore.edit { prefs ->
             val savedUrl = prefs[Keys.BASE_URL]
             val fcmToken = prefs[Keys.FCM_DEVICE_TOKEN]
+            val savedTheme = prefs[Keys.THEME_PREFERENCE]
             prefs.clear()
             if (keepBaseUrl && !savedUrl.isNullOrBlank()) {
                 prefs[Keys.BASE_URL] = savedUrl
             }
             if (!fcmToken.isNullOrBlank()) {
                 prefs[Keys.FCM_DEVICE_TOKEN] = fcmToken
+            }
+            if (!savedTheme.isNullOrBlank()) {
+                prefs[Keys.THEME_PREFERENCE] = savedTheme
             }
         }
     }

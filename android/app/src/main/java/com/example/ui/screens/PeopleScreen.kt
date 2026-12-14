@@ -64,14 +64,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.CircleShape
 import com.example.data.model.CreatorProfile
 import com.example.data.model.FeedPost
 import com.example.data.model.FollowStatus
 import com.example.data.model.OpenToOptions
 import com.example.data.model.SessionConfig
+import com.example.ui.components.AvatarZoomTarget
 import com.example.ui.components.EditorialAvatar
 import com.example.ui.components.FollowActionButton
 import com.example.ui.components.OpenToPill
+import com.example.ui.components.ProfileAvatarLightboxDialog
 import com.example.ui.components.openExternalUrl
 import com.example.ui.viewmodel.MainUiState
 import com.example.ui.viewmodel.PeopleFilter
@@ -337,6 +340,8 @@ private fun BuilderNetworkCard(
     onFollowToggle: () -> Unit,
     onConnectClick: () -> Unit
 ) {
+    var showAvatarZoom by remember { mutableStateOf(false) }
+
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -352,7 +357,14 @@ private fun BuilderNetworkCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                EditorialAvatar(name = creator.name, imageUrl = creator.profilePic, size = 48.dp)
+                EditorialAvatar(
+                    name = creator.name,
+                    imageUrl = creator.profilePic,
+                    size = 48.dp,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { showAvatarZoom = true }
+                )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -459,6 +471,19 @@ private fun BuilderNetworkCard(
             }
         }
     }
+
+    if (showAvatarZoom) {
+        ProfileAvatarLightboxDialog(
+            avatar = AvatarZoomTarget(
+                name = creator.name,
+                username = creator.username,
+                headline = creator.headline,
+                imageUrl = creator.profilePic,
+                isOwnAccount = false
+            ),
+            onDismiss = { showAvatarZoom = false }
+        )
+    }
 }
 
 @Composable
@@ -514,6 +539,7 @@ fun CreatorProfileBottomSheet(
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showAvatarZoom by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -530,7 +556,15 @@ fun CreatorProfileBottomSheet(
             item(key = "creator_sheet_header") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        EditorialAvatar(name = creator.name, imageUrl = creator.profilePic, size = 60.dp)
+                        EditorialAvatar(
+                            name = creator.name,
+                            imageUrl = creator.profilePic,
+                            size = 60.dp,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showAvatarZoom = true }
+                                .testTag("creator_sheet_avatar")
+                        )
                         Spacer(Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -684,5 +718,18 @@ fun CreatorProfileBottomSheet(
                 }
             }
         }
+    }
+
+    if (showAvatarZoom) {
+        ProfileAvatarLightboxDialog(
+            avatar = AvatarZoomTarget(
+                name = creator.name,
+                username = creator.username,
+                headline = creator.headline,
+                imageUrl = creator.profilePic,
+                isOwnAccount = isOwnAccount
+            ),
+            onDismiss = { showAvatarZoom = false }
+        )
     }
 }

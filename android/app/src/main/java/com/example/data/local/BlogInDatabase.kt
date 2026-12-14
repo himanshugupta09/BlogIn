@@ -30,6 +30,7 @@ data class CachedPostEntity(
     val isLiked: Boolean = false,
     val isBookmarked: Boolean = false,
     val publishedAt: String?,
+    val shareUrl: String? = null,
     val authorId: Int,
     val authorUsername: String,
     val authorName: String,
@@ -117,7 +118,7 @@ interface CachedCreatorDao {
 
 @Database(
     entities = [CachedPostEntity::class, CachedCreatorEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class BlogInCacheDatabase : RoomDatabase() {

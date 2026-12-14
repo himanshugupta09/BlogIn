@@ -1,8 +1,9 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,8 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -74,11 +77,13 @@ import com.example.data.model.SuggestedNicheTags
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.MainUiState
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun AuthOnboardingScreen(
     session: SessionConfig,
     uiState: MainUiState,
+    isDarkTheme: Boolean,
+    onToggleDayNight: () -> Unit,
     onSaveAndCheckHealth: (String) -> Unit,
     onLogin: (baseUrl: String, usernameOrEmail: String, password: String) -> Unit,
     onSignup: (baseUrl: String, request: SignupRequestDto) -> Unit,
@@ -119,50 +124,54 @@ fun AuthOnboardingScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Top Server URL Pill
-            item(key = "server_pill") {
+            // Branded Header (server URL config hidden behind subtle long-press on BlogIn title)
+            item(key = "auth_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "BlogIn",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable { showServerDialog = true }
-                            .testTag("auth_server_pill")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Cloud,
-                                contentDescription = "Configure server",
-                                tint = if (uiState.lastHealthCheck?.reachable == true) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                },
-                                modifier = Modifier.size(16.dp)
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = { showServerDialog = true }
                             )
-                            Spacer(Modifier.width(6.dp))
+                            .testTag("auth_brand_title")
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_blogin_brand_mark),
+                            contentDescription = stringResource(R.string.app_name),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                        Column {
                             Text(
-                                text = baseUrl.removePrefix("https://").removePrefix("http://"),
+                                text = "BlogIn",
+                                style = MaterialTheme.typography.displaySmall,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Text(
+                                text = stringResource(R.string.feed_masthead_subtitle),
                                 style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 170.dp)
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = onToggleDayNight,
+                        modifier = Modifier.testTag("auth_theme_toggle_btn")
+                    ) {
+                        Icon(
+                            imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                            contentDescription = stringResource(R.string.cd_toggle_theme)
+                        )
                     }
                 }
             }
@@ -293,7 +302,7 @@ fun AuthOnboardingScreen(
                             OutlinedTextField(
                                 value = usernameOrEmail,
                                 onValueChange = { usernameOrEmail = it },
-                                label = { Text("Username (min 3 chars, e.g. craft_builder)") },
+                                label = { Text("Username (e.g. craft_builder)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -332,7 +341,7 @@ fun AuthOnboardingScreen(
 
                             Button(
                                 onClick = { signupStep = 2 },
-                                enabled = usernameOrEmail.trim().length >= 3 && displayName.isNotBlank() && email.trim().contains("@") && password.length >= 6,
+                                enabled = usernameOrEmail.isNotBlank() && displayName.isNotBlank() && email.contains("@") && password.length >= 6,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("signup_next_step_btn")
@@ -376,10 +385,9 @@ fun AuthOnboardingScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 OpenToOptions.all.forEach { option ->
-                                    val isChosen = OpenToOptions.matches(selectedOpenTo, option)
                                     FilterChip(
-                                        selected = isChosen,
-                                        onClick = { selectedOpenTo = if (isChosen) null else option },
+                                        selected = selectedOpenTo == option,
+                                        onClick = { selectedOpenTo = if (selectedOpenTo == option) null else option },
                                         label = { Text(option) }
                                     )
                                 }
@@ -439,7 +447,7 @@ fun AuthOnboardingScreen(
                                                 preferredHashtags = selectedHashtags.toList(),
                                                 headline = headline.trim().takeIf { it.isNotBlank() },
                                                 location = location.trim().takeIf { it.isNotBlank() },
-                                                openTo = OpenToOptions.toWire(selectedOpenTo),
+                                                openTo = selectedOpenTo,
                                                 skills = skills
                                             )
                                         )

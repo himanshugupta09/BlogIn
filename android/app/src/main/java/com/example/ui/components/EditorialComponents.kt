@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Favorite
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -57,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -147,6 +150,7 @@ fun PostTypeBadge(postType: PostType, modifier: Modifier = Modifier) {
 
 @Composable
 fun OpenToPill(openTo: String, modifier: Modifier = Modifier) {
+    val label = OpenToOptions.toDisplay(openTo) ?: return
     Surface(
         shape = RoundedCornerShape(50),
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
@@ -154,7 +158,7 @@ fun OpenToPill(openTo: String, modifier: Modifier = Modifier) {
         modifier = modifier
     ) {
         Text(
-            text = OpenToOptions.toLabel(openTo),
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -237,9 +241,10 @@ fun FollowActionButton(
 fun AttachmentsGallery(
     imageUrl: String?,
     attachments: List<AttachmentItem>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenAttachment: ((List<AttachmentItem>, Int) -> Unit)? = null,
+    onDeleteAttachment: ((AttachmentItem) -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val mediaItems = remember(imageUrl, attachments) {
         val list = mutableListOf<AttachmentItem>()
         if (attachments.isNotEmpty()) {
@@ -250,6 +255,18 @@ fun AttachmentsGallery(
         list
     }
     if (mediaItems.isEmpty()) return
+
+    var localLightboxIndex by remember(mediaItems) { mutableStateOf<Int?>(null) }
+    var pendingDeleteItem by remember { mutableStateOf<AttachmentItem?>(null) }
+
+    val openItem: (AttachmentItem) -> Unit = { clicked ->
+        val idx = mediaItems.indexOf(clicked).coerceAtLeast(0)
+        if (onOpenAttachment != null) {
+            onOpenAttachment(mediaItems, idx)
+        } else {
+            localLightboxIndex = idx
+        }
+    }
 
     val visualItems = mediaItems.filter { it.type == "image" || it.type == "video" }
     val docOrAudioItems = mediaItems.filter { it.type != "image" && it.type != "video" }
@@ -265,7 +282,8 @@ fun AttachmentsGallery(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f),
-                onOpen = { openExternalUrl(context, item.url) }
+                onOpen = { openItem(item) },
+                onRequestDelete = onDeleteAttachment?.let { { pendingDeleteItem = item } }
             )
         } else if (visualItems.size > 1) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -275,7 +293,8 @@ fun AttachmentsGallery(
                         modifier = Modifier
                             .width(240.dp)
                             .aspectRatio(4f / 3f),
-                        onOpen = { openExternalUrl(context, item.url) }
+                        onOpen = { openItem(item) },
+                        onRequestDelete = onDeleteAttachment?.let { { pendingDeleteItem = item } }
                     )
                 }
             }
@@ -289,7 +308,7 @@ fun AttachmentsGallery(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
-                    .clickable { openExternalUrl(context, doc.url) }
+                    .clickable { openItem(doc) }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -326,9 +345,56 @@ fun AttachmentsGallery(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    if (onDeleteAttachment != null) {
+                        IconButton(
+                            onClick = { pendingDeleteItem = doc },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.DeleteOutline,
+                                contentDescription = "Remove attachment",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+
+    localLightboxIndex?.let { index ->
+        MediaLightboxDialog(
+            items = mediaItems,
+            initialIndex = index,
+            onDismiss = { localLightboxIndex = null },
+            onDeleteAttachment = onDeleteAttachment
+        )
+    }
+
+    pendingDeleteItem?.let { itemToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteItem = null },
+            title = { Text("Remove attachment?") },
+            text = {
+                Text("This removes the file from the message and deletes it from cloud storage for everyone.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteItem = null
+                        onDeleteAttachment?.invoke(itemToDelete)
+                    }
+                ) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteItem = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -336,7 +402,8 @@ fun AttachmentsGallery(
 private fun MediaTile(
     item: AttachmentItem,
     modifier: Modifier,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onRequestDelete: (() -> Unit)? = null
 ) {
     Box(
         modifier = modifier
@@ -364,6 +431,27 @@ private fun MediaTile(
                         .padding(6.dp)
                         .size(34.dp)
                 )
+            }
+        }
+        if (onRequestDelete != null) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.68f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRequestDelete)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Remove attachment",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }
