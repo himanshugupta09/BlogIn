@@ -57,6 +57,36 @@ ALLOWED_MEDIA_MIME_TYPES = ALLOWED_IMAGE_MIME_TYPES | {
     "application/octet-stream",
 }
 
+_MIME_ALIASES = {
+    "image/jpg": "image/jpeg",
+    "audio/m4a": "audio/mp4",
+    "audio/x-m4a": "audio/mp4",
+    "audio/mp3": "audio/mpeg",
+    "audio/x-wav": "audio/wav",
+}
+
+_MIME_TO_EXTENSION = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "audio/mp4": ".m4a",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/aac": ".aac",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
+
 
 def resolve_upload_dir() -> Path:
     upload_path = Path(settings.UPLOAD_DIR)
@@ -109,7 +139,15 @@ def validate_media_metadata(
             detail="Invalid file name.",
         )
 
+    normalized_ct = ""
+    if content_type:
+        raw_ct = content_type.lower().split(";")[0].strip()
+        normalized_ct = _MIME_ALIASES.get(raw_ct, raw_ct)
+
     suffix = Path(filename).suffix.lower()
+    if not suffix and normalized_ct in _MIME_TO_EXTENSION:
+        suffix = _MIME_TO_EXTENSION[normalized_ct]
+
     if suffix in ALLOWED_IMAGE_EXTENSIONS:
         kind: AttachmentType = "image"
     elif not images_only and suffix in ALLOWED_VIDEO_EXTENSIONS:
@@ -129,13 +167,12 @@ def validate_media_metadata(
             detail=f"Unsupported file format '{suffix}'. Allowed: {allowed_desc}.",
         )
 
-    if content_type:
-        ct = content_type.lower().split(";")[0].strip()
+    if normalized_ct:
         allowed_mimes = ALLOWED_IMAGE_MIME_TYPES if images_only else ALLOWED_MEDIA_MIME_TYPES
-        if ct != "application/octet-stream" and ct not in allowed_mimes:
+        if normalized_ct != "application/octet-stream" and normalized_ct not in allowed_mimes:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported MIME type '{ct}'.",
+                detail=f"Unsupported MIME type '{normalized_ct}'.",
             )
 
     return suffix, kind

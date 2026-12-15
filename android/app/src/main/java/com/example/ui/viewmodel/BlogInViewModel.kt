@@ -1082,7 +1082,7 @@ class BlogInViewModel(application: Application) : AndroidViewModel(application) 
             }
             _uiState.update { it.copy(isSendingChatMessage = false) }
             result.onFailure { err ->
-                _snackbarMessages.tryEmit(err.message ?: "Failed to send message")
+                _snackbarMessages.tryEmit(BlogInRepository.formatApiError(err))
             }
         }
     }

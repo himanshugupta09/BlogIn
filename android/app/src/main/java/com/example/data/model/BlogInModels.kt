@@ -641,7 +641,10 @@ data class MediaSignResponseDto(
     @Json(name = "storage_key") val storageKey: String? = null,
     @Json(name = "object_key") val objectKey: String? = null,
     val key: String? = null,
+    @Json(name = "session_id") val sessionId: String? = null,
+    @Json(name = "attachment_type") val attachmentType: String? = null,
     @Json(name = "resource_type") val resourceType: String? = null,
+    @Json(name = "recommended_chunk_bytes") val recommendedChunkBytes: Int? = null,
     @Json(name = "chunk_size") val chunkSize: Int? = null,
     @Json(name = "upload_id") val uploadId: String? = null
 )
@@ -649,20 +652,20 @@ data class MediaSignResponseDto(
 @JsonClass(generateAdapter = true)
 data class MediaConfirmRequestDto(
     val url: String,
-    val type: String,
-    val name: String? = null,
-    @Json(name = "mime_type") val mimeType: String? = null,
-    val size: Int? = null,
-    val folder: String? = null,
-    val provider: String? = null,
-    @Json(name = "public_id") val publicId: String? = null,
-    @Json(name = "storage_key") val storageKey: String? = null
+    val filename: String,
+    @Json(name = "mime_type") val mimeType: String = "application/octet-stream",
+    val folder: String = "posts",
+    val size: Int = 0,
+    @Json(name = "session_id") val sessionId: String? = null,
+    val storage: String? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class MediaConfirmResponseDto(
     val attachment: AttachmentItemDto? = null,
     val url: String? = null,
+    val storage: String? = null,
+    @Json(name = "session_id") val sessionId: String? = null,
     val type: String? = null,
     val name: String? = null,
     @Json(name = "mime_type") val mimeType: String? = null,

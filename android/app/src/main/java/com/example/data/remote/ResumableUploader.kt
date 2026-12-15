@@ -3,6 +3,7 @@ package com.example.data.remote
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.example.data.model.AttachmentItemDto
 import com.example.data.model.MediaConfirmRequestDto
 import com.example.data.model.MediaSignRequestDto
@@ -65,7 +66,7 @@ class ResumableUploader(
 
     fun inspectUri(uri: Uri): LocalMediaSelection {
         val resolver = context.contentResolver
-        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+        val mimeType = resolver.getType(uri)?.trim()?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         var name = "attachment_${System.currentTimeMillis()}"
         var size = 0L
 
@@ -82,6 +83,15 @@ class ResumableUploader(
                     }
                 }
             }
+
+        if (!name.contains('.')) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+            if (!ext.isNullOrBlank()) {
+                name = "$name.$ext"
+            } else if (mimeType.startsWith("image/")) {
+                name = "$name.jpg"
+            }
+        }
 
         if (size <= 0L) {
             size = runCatching {
@@ -203,14 +213,12 @@ class ResumableUploader(
         val confirmed = api.confirmMediaUpload(
             MediaConfirmRequestDto(
                 url = uploadedMeta.url,
-                type = selection.attachmentType,
-                name = selection.fileName,
+                filename = selection.fileName,
                 mimeType = selection.mimeType,
-                size = uploadedMeta.sizeBytes.toInt(),
                 folder = folder,
-                provider = signRes.provider,
-                publicId = uploadedMeta.publicId ?: signRes.publicId,
-                storageKey = signRes.storageKey ?: signRes.objectKey ?: signRes.key
+                size = uploadedMeta.sizeBytes.toInt(),
+                sessionId = signRes.sessionId,
+                storage = signRes.provider
             )
         )
 
@@ -295,7 +303,7 @@ class ResumableUploader(
         signRes: MediaSignResponseDto,
         onProgress: (Float) -> Unit
     ): DirectUploadOutcome {
-        val chunkLimit = (signRes.chunkSize?.toLong() ?: CLOUDINARY_CHUNK_BYTES)
+        val chunkLimit = ((signRes.recommendedChunkBytes ?: signRes.chunkSize)?.toLong() ?: CLOUDINARY_CHUNK_BYTES)
             .coerceAtLeast(1024L * 1024L)
 
         // Single POST for files <= 5MB

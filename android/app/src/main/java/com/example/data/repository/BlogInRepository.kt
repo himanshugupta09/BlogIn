@@ -1105,7 +1105,7 @@ class BlogInRepository(
                     ChatNotifyRequestDto(
                         recipientId = recipientId,
                         conversationId = convId,
-                        text = text.ifBlank { "Sent ${uploaded.size} attachment(s)" },
+                        text = text.ifBlank { "Sent ${uploaded.size} attachment(s)" }.take(240),
                         senderName = senderName
                     )
                 )

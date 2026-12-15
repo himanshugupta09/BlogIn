@@ -1,7 +1,8 @@
 from datetime import datetime
 from typing import Annotated, List, Literal, Optional
+from urllib.parse import urlparse
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 PostType = Literal["insight", "showcase", "question", "opportunity", "resource"]
@@ -245,6 +246,25 @@ class MediaSignRequest(BaseModel):
     folder: Literal["posts", "avatars", "chat"] = "posts"
     total_size: Optional[int] = Field(default=None, ge=1)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_sign_fields(cls, data):
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if isinstance(normalized.get("filename"), str):
+            normalized["filename"] = normalized["filename"].strip()[:255]
+        if isinstance(normalized.get("mime_type"), str) and not normalized["mime_type"].strip():
+            normalized["mime_type"] = None
+        if isinstance(normalized.get("total_size"), int) and normalized["total_size"] <= 0:
+            normalized["total_size"] = None
+        raw_folder = normalized.get("folder")
+        if raw_folder is None or (isinstance(raw_folder, str) and not raw_folder.strip()):
+            normalized["folder"] = "posts"
+        elif isinstance(raw_folder, str) and raw_folder.strip().startswith("blogram/"):
+            normalized["folder"] = raw_folder.strip().removeprefix("blogram/")
+        return normalized
+
 
 class MediaConfirmRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=500)
@@ -254,6 +274,51 @@ class MediaConfirmRequest(BaseModel):
     size: int = Field(default=0, ge=0)
     session_id: Optional[str] = Field(default=None, max_length=64)
     storage: Optional[str] = Field(default=None, max_length=40)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_client_aliases(cls, data):
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+
+        # Backwards-compatibility with Android clients sending `name` instead of `filename`
+        raw_filename = normalized.get("filename")
+        if not isinstance(raw_filename, str) or not raw_filename.strip():
+            alt_name = normalized.get("name")
+            if isinstance(alt_name, str) and alt_name.strip():
+                normalized["filename"] = alt_name.strip()[:255]
+            elif isinstance(normalized.get("url"), str) and normalized["url"].strip():
+                basename = urlparse(normalized["url"].strip()).path.rsplit("/", 1)[-1]
+                normalized["filename"] = (basename or "attachment")[:255]
+        else:
+            normalized["filename"] = raw_filename.strip()[:255]
+
+        if not normalized.get("storage") and isinstance(normalized.get("provider"), str):
+            prov = normalized["provider"].strip()
+            if prov:
+                normalized["storage"] = prov[:40]
+
+        raw_mime = normalized.get("mime_type")
+        if not isinstance(raw_mime, str) or len(raw_mime.strip()) < 3:
+            kind_hint = str(normalized.get("type") or "").strip().lower()
+            normalized["mime_type"] = {
+                "image": "image/jpeg",
+                "video": "video/mp4",
+                "audio": "audio/mpeg",
+            }.get(kind_hint, "application/octet-stream")
+        else:
+            normalized["mime_type"] = raw_mime.strip()[:120]
+
+        raw_folder = normalized.get("folder")
+        if raw_folder is None or (isinstance(raw_folder, str) and not raw_folder.strip()):
+            normalized["folder"] = "posts"
+        elif isinstance(raw_folder, str) and raw_folder.strip().startswith("blogram/"):
+            normalized["folder"] = raw_folder.strip().removeprefix("blogram/")
+
+        if normalized.get("size") is None:
+            normalized["size"] = 0
+        return normalized
 
 
 class MediaDeleteRequest(BaseModel):

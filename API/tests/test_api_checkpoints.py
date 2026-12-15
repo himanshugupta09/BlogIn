@@ -524,6 +524,35 @@ async def test_direct_to_storage_sign_confirm_and_avatar_url(client, monkeypatch
     assert r2_conf.status_code == 201
     assert r2_conf.json()["url"] == rdata["public_url"]
 
+    # Backwards-compatible Android `#5` confirm payload (`name` alias, omitted `session_id`, extensionless image filename)
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "")
+    monkeypatch.setattr(settings, "S3_BUCKET", "")
+    noext_sign = await client.post(
+        "/media/sign",
+        headers=h,
+        json={"filename": "1000012345", "mime_type": "image/jpeg", "folder": "avatars", "total_size": 4096},
+    )
+    assert noext_sign.status_code == 200
+    assert noext_sign.json()["attachment_type"] == "image"
+
+    alias_conf = await client.post(
+        "/media/confirm",
+        headers=h,
+        json={
+            "url": "https://res.cloudinary.com/demo/image/upload/v1/blogram/avatars/avatar.jpg",
+            "type": "image",
+            "name": "1000012345",
+            "mime_type": "image/jpeg",
+            "size": 4096,
+            "folder": "avatars",
+            "provider": "cloudinary",
+        },
+    )
+    assert alias_conf.status_code == 201
+    assert alias_conf.json()["session_id"] == noext_sign.json()["session_id"]
+    assert alias_conf.json()["attachment"]["name"] == "1000012345"
+    assert alias_conf.json()["attachment"]["type"] == "image"
+
 
 @pytest.mark.asyncio
 async def test_shareable_post_link_og_page_and_server_admin_flag(client):

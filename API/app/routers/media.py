@@ -153,6 +153,22 @@ async def confirm_direct_upload(
                 )
             )
         ).scalar_one_or_none()
+    if session is None:
+        session = (
+            await db.execute(
+                select(UploadSession)
+                .where(
+                    and_(
+                        UploadSession.user_id == current_user.id,
+                        UploadSession.status == "signed",
+                        UploadSession.filename == payload.filename.strip()[:255],
+                        UploadSession.folder == f"blogram/{payload.folder}",
+                    )
+                )
+                .order_by(UploadSession.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
 
     if session is None:
         session = UploadSession(
